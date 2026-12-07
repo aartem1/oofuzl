@@ -6,6 +6,7 @@ from collections import namedtuple
 
 from . import config as _config
 from . import discovery as _discovery
+from . import mobile as _mobile
 
 # What a subject was measured at, against what it must stay under -- the
 # three numbers a rule check produces together, always used together.
@@ -330,13 +331,24 @@ def lint_findings(layer):
 
 
 def cycle_findings(layer):
+    """`import_cycle` findings. A Kotlin or Swift cycle counts only from
+    `layer["cycle_min_files"][language]` files (default `CYCLE_MIN_FILES`):
+    a cycle between files of one module is legal there. Python and JS cycles
+    count from two modules."""
     out = []
+    thresholds = layer.get("cycle_min_files") or {}
     for cycle in layer.get("cycles", []):
+        langs = {_mobile.language_of(path) for path in cycle}
+        threshold = 2
+        if len(langs) == 1 and None not in langs:
+            threshold = thresholds.get(next(iter(langs)), _mobile.CYCLE_MIN_FILES)
+            if len(cycle) < threshold:
+                continue
         out.append({
             "id": "import_cycle:%s" % "|".join(cycle),
             "kind": "import_cycle", "layer": "L2", "level": "warn",
             "subject": {"modules": cycle},
-            "metric": "import_cycle", "value": len(cycle), "threshold": 2,
+            "metric": "import_cycle", "value": len(cycle), "threshold": threshold,
             "evidence": {"modules": cycle},
         })
     return out
