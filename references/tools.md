@@ -377,7 +377,7 @@ resolved types.
 **Dead-code candidates** (`mobile.dead_symbols`, layer `dead`, `tool: tree-sitter`). A candidate is
 a top-level or type-member declaration in a source file (not a test, not generated code) whose name
 appears nowhere else: not in any scanned file, tests included, and not in a resource file. Resource
-files are read as plain words: Kotlin `.java .xml .pro .kts .gradle .txt`; Swift `.storyboard .xib
+files are read as plain words: Kotlin `.java .xml .pro .kts .gradle .txt` and `META-INF/services/*`; Swift `.storyboard .xib
 .plist .m .h .mm .strings .yml .yaml .json .stencil`. The folders `.git`, `build`, `.gradle`,
 `DerivedData`, `Carthage` and `Pods` are skipped.
 
@@ -391,8 +391,10 @@ files are read as plain words: Kotlin `.java .xml .pro .kts .gradle .txt`; Swift
   system calls (`body`, `previews`, `makeUIView`, `hash`, `encode`, `description` and others), Swift
   stored properties, Kotlin properties with an annotation, types conforming to `PreviewProvider`,
   names in backticks. The count per rule is `dead.skipped_by_rule`.
-- A Kotlin short template `"$NAME"` is one string leaf in the grammar, so the names in it are read
-  from the literal's text; `"${NAME}"` is parsed as code.
+- Every word inside a string literal counts as a use: code generators and reflection name types
+  in strings (hh-android's analytics-gen writes `interfaceName = "FormFieldTouchAnalyticsEvent"` and
+  generates the implementation). This also covers Kotlin's short template `"$NAME"`, which the
+  grammar gives as plain string text.
 - A file with a parse error loses subtrees into error nodes, so every word of its text counts as a
   use. A missed reference would turn a used symbol into dead code; the cost is a missed candidate.
 - Name-based means a call through an interface, an overload or a same-named symbol elsewhere counts

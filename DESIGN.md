@@ -463,13 +463,13 @@ priority are decided in §8, not here.
 **Kotlin and Swift** (0.9.0): candidates by name from the tree-sitter scan (`tool: tree-sitter`). A
 top-level or type-member declaration in a source file is a candidate when its name appears nowhere
 else, in any scanned file (tests count as use) or in a resource file (Kotlin `.java .xml .pro .kts
-.gradle .txt`; Swift `.storyboard .xib .plist .m .h .mm .strings .yml .yaml .json .stencil`).
+.gradle .txt`, `META-INF/services/*`; Swift `.storyboard .xib .plist .m .h .mm .strings .yml .yaml .json .stencil`).
 Confidence 100: nothing else names it. Confidence 60: a member of a type that inherits a name missing
 from the repository, so it may implement an external protocol or interface. Not candidates: local
 declarations, extensions, `override`/`operator`/`dynamic`, entry-point annotations (DI, `@Test`,
 `@Preview`, `@objc`, `@IBAction` and the like), names the system calls, Swift stored properties,
 annotated Kotlin properties, `PreviewProvider` types, backtick names; the count per rule is
-`dead.skipped_by_rule`. `"$NAME"` templates are read from the string text. A file with a parse
+`dead.skipped_by_rule`. Every word inside a string literal counts as a use (code generators, reflection, `"$NAME"`). A file with a parse
 error counts every word as used. Without a build, tree-sitter sees names, not symbols: a call
 through an interface or an overload counts as a use, so this is a list to inspect. `--build` adds
 Periphery for Swift, which is type-aware; Kotlin has no such tool without a build.

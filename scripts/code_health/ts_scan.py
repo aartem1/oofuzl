@@ -398,17 +398,16 @@ def swift_imports(root):
     return out
 
 
-_TEMPLATE_NAME = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+_STRING_LEAVES = {"string_content", "line_str_text", "multi_line_str_text"}
 _WORD = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def identifiers(root, skip_ids, source):
     """Names the file refers to, without the names it declares.
 
-    Two places the grammar does not give as identifier nodes: Kotlin's short
-    string template `"$NAME"` is one `string_content` leaf (`"${NAME}"` is
-    parsed), and a file with a syntax error loses whole subtrees into ERROR
-    nodes. A missed reference turns a used symbol into dead code, so a file
+    Two places the grammar does not give as identifier nodes: names inside
+    string literals (generators, reflection, Kotlin's `"$NAME"`), and a file
+    with a syntax error, which loses whole subtrees into ERROR nodes. A missed reference turns a used symbol into dead code, so a file
     with an error counts every word of its text as used.
     """
     if root.has_error:
@@ -417,11 +416,15 @@ def identifiers(root, skip_ids, source):
     for leaf in _leaves(root):
         if leaf.type in _NAME_LEAVES and leaf.id not in skip_ids:
             used.add(_text(leaf))
-        elif leaf.type == "string_content" and leaf.parent.id not in strings:
-            # `"a$NAME"` comes as several `string_content` leaves (`a`, `$`,
-            # `NAME`), so the template is read from the whole literal.
+        elif leaf.type in _STRING_LEAVES and leaf.parent.id not in strings:
+            # Every word of a string literal is a use: code generators and
+            # reflection name types in strings (analytics-gen on hh-android:
+            # `interfaceName = "FormFieldTouchAnalyticsEvent"`). Kotlin's
+            # `"a$NAME"` comes as several leaves (`a`, `$`, `NAME`), so the
+            # words are read from the whole literal.
             strings.add(leaf.parent.id)
-            used.update(_TEMPLATE_NAME.findall(_text(leaf.parent)))
+            used.update(w.decode("ascii") for w in _WORD.findall(
+                source[leaf.parent.start_byte:leaf.parent.end_byte]))
     return sorted(used)
 
 

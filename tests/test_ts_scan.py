@@ -220,6 +220,14 @@ class IdentifierTests(ScannerCase):
         row = self.scan("a.kt", 'fun f() = "${X.y}"\n')
         self.assertIn("X", row["identifiers"])
 
+    def test_a_name_in_a_plain_string_is_a_use(self):
+        # hh-android: analytics-gen writes `interfaceName = "FormFieldTouchAnalyticsEvent"`
+        # and generates the code that implements it; the type looked unused.
+        for name, source in (("a.kt", 'val n = "FormFieldTouchAnalyticsEvent"\n'),
+                             ("a.swift", 'let n = "FormFieldTouchAnalyticsEvent"\n')):
+            row = self.scan(name, source)
+            self.assertIn("FormFieldTouchAnalyticsEvent", row["identifiers"], name)
+
     def test_a_declared_name_is_not_a_use(self):
         row = self.scan("a.kt", "val LONELY = 1\nfun f() = 2\n")
         self.assertNotIn("LONELY", row["identifiers"])

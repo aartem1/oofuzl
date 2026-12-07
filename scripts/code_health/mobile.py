@@ -269,7 +269,8 @@ def _usage_words(repo_root, languages, scanned, max_bytes=None):
         if own is not None:
             targets, cap = ([own] if own in words else []), None
         else:
-            targets, cap = [lang for lang in languages if rel.endswith(_RESOURCE_EXT[lang])], \
+            targets, cap = [lang for lang in languages if rel.endswith(_RESOURCE_EXT[lang])
+                            or (lang == "kotlin" and "/META-INF/services/" in "/" + rel)], \
                 max_bytes
         path = os.path.join(str(repo_root), rel)
         if not targets or os.path.islink(path):

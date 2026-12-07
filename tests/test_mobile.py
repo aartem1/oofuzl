@@ -350,6 +350,15 @@ class DeadSymbolsTests(unittest.TestCase):
             untracked={".build/checkouts/Lib/x.h": "Hidden"}, max_bytes=50)
         self.assertEqual(self.names(symbols), ["Big", "Hidden"])
 
+    def test_a_service_loader_file_is_a_resource(self):
+        # hh-android: a KSP processor is named only in
+        # META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider.
+        rows = [kt("P.kt", "p", [decl("Provider")])]
+        symbols, _, _ = self.run_dead(
+            rows, resources={"src/main/resources/META-INF/services/a.b.SymbolProcessorProvider":
+                             "p.Provider\n"})
+        self.assertEqual(self.names(symbols), [])
+
     def test_build_directories_are_not_read_as_resources(self):
         rows = [kt("A.kt", "p", [decl("Gen")])]
         by = {r["file"]: r for r in rows}
