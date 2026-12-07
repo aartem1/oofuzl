@@ -232,6 +232,76 @@ class JavaScriptOnlyRepoTests(LayerStatusContractTests):
         self.assert_no_confident_zero(self.doc)
 
 
+def make_kotlin_repo_with_scripts():
+    """hh-android in miniature: Kotlin code plus a couple of Python helper
+    scripts. The Python pass ran, so `imports` and `dead` said `measured`
+    over 32 scripts while 20267 Kotlin files went unmentioned."""
+    root = Path(tempfile.mkdtemp())
+    src = root / "app" / "src" / "main" / "java" / "ru" / "hh"
+    src.mkdir(parents=True)
+    (src / "Main.kt").write_text("package ru.hh\n\nfun main() {\n    println(1)\n}\n",
+                                 encoding="utf-8")
+    (src / "Util.kt").write_text("package ru.hh\n\nfun util(x: Int) = x + 1\n",
+                                 encoding="utf-8")
+    (src / "Legacy.java").write_text("class Legacy {}\n", encoding="utf-8")
+    (root / "scripts").mkdir()
+    (root / "scripts" / "tool.py").write_text("import os\n\n\ndef run():\n    return os.sep\n",
+                                              encoding="utf-8")
+    (root / "scripts" / "run.sh").write_text("echo hi\n", encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@example.com", "-c", "user.name=t",
+         "commit", "-qm", "init")
+    return root
+
+
+class UncoveredLanguageTests(unittest.TestCase):
+    """A layer that measured one language must not read as measuring the
+    repository when most of its code is in a language it cannot see."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = run_measure(make_kotlin_repo_with_scripts(),
+                              "--layers", "imports,dead,derived")
+
+    def test_import_layer_names_the_languages_it_did_not_measure(self):
+        layer = self.doc["layers"]["imports"]
+        self.assertEqual(layer["status"], "partial")
+        self.assertEqual(layer["languages_not_measured"], {"java": 1, "kotlin": 2})
+        self.assertIn("kotlin (2 files)", layer["reason"])
+
+    def test_dead_code_layer_names_the_languages_it_did_not_measure(self):
+        layer = self.doc["layers"]["dead"]
+        self.assertNotEqual(layer["status"], "measured")
+        self.assertEqual(layer["languages_not_measured"], {"java": 1, "kotlin": 2})
+        self.assertIn("kotlin (2 files)", layer["reason"])
+
+    def test_symbol_collisions_say_they_cover_python_only(self):
+        layer = self.doc["layers"]["derived"]
+        self.assertNotEqual(layer["status"], "measured")
+        self.assertIn("kotlin", layer["reason"])
+
+    def test_a_repository_with_no_measured_language_names_its_own(self):
+        root = make_kotlin_repo_with_scripts()
+        (root / "scripts" / "tool.py").unlink()
+        _git(root, "add", "-A")
+        _git(root, "-c", "user.email=t@example.com", "-c", "user.name=t",
+             "commit", "-qm", "no python")
+        doc = run_measure(root, "--layers", "imports,dead")
+        for name in ("imports", "dead"):
+            self.assertEqual(doc["layers"][name]["status"], "not_measured")
+            self.assertIn("kotlin (2 files)", doc["layers"][name]["reason"])
+
+
+class LanguageBreakdownTests(unittest.TestCase):
+    def test_summary_counts_source_files_and_lines_per_language(self):
+        doc = run_measure(make_kotlin_repo_with_scripts(), "--layers", "size")
+        by_language = doc["summary"]["by_language"]
+        self.assertEqual(by_language["kotlin"], {"files": 2, "loc": 8})
+        self.assertEqual(by_language["java"]["files"], 1)
+        self.assertNotIn("shell", by_language)
+
+
 class DupAssemblyTests(unittest.TestCase):
     """`dup` is assembled from two independent sources, so its status has to
     come from both. jscpd is usually absent on this machine, which would hide

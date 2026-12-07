@@ -15,7 +15,9 @@ script turns each rating into evidence:
   gives the debt to remove for the next letter and the files carrying most;
 - security review: share of reviewed hotspots (A >=80 %, B >=70 %,
   C >=50 %, D >=30 %) and how many more hotspots to review;
-- coverage, duplication: no letter; the value and the files that move it.
+- coverage, duplication: no letter; the value and the files that move it;
+- with --measure: `unanalyzed`, the repository's languages the server has
+  no analyzer for, with their share of the code -- ratings say nothing there.
 
 Reads only. The token comes from SONAR_TOKEN or --token-file and is never
 printed. Output: JSON on stdout.
@@ -227,7 +229,33 @@ def _top_files(api, project, metric):
     return rows
 
 
-def explain(api, project):
+# The measurer's language name -> Sonar's language keys that analyze it.
+SONAR_KEYS = {
+    "python": ("py",), "javascript": ("js", "ts"), "go": ("go",),
+    "java": ("java",), "kotlin": ("kotlin",), "rust": ("rust",),
+    "ruby": ("ruby",), "php": ("php",), "c": ("c",), "c++": ("cpp",),
+    "c#": ("cs",), "swift": ("swift",), "scala": ("scala",), "lua": ("lua",),
+    "objective-c": ("objc",),
+}
+
+
+def unanalyzed(api, by_language):
+    """Languages of the repository the server has no analyzer for.
+
+    A rating over code Sonar never read is not an A: Community Build has no
+    Swift, and on ios-apps it analysed json and yaml and gave A everywhere.
+    """
+    known = {row["key"] for row in api.get("/api/languages/list").get("languages", [])}
+    total = sum(entry["loc"] for entry in by_language.values()) or 1
+    rows = [{"language": name, "files": entry["files"], "loc": entry["loc"],
+             "share": round(entry["loc"] / float(total), 3)}
+            for name, entry in by_language.items()
+            if not known.intersection(SONAR_KEYS.get(name, (name,)))]
+    rows.sort(key=lambda row: (-row["loc"], row["language"]))
+    return rows
+
+
+def explain(api, project, by_language=None):
     measures = _measures(api, project)
     reliability = _issue_rating(
         api, project, "reliability", "RELIABILITY",
@@ -245,9 +273,19 @@ def explain(api, project):
         coverage["note"] = "отчёт покрытия не подавался или не сопоставился с файлами"
     duplication = {"rating": "duplication", "percent": measures.get("duplicated_lines_density"),
                    "top_files": _top_files(api, project, "duplicated_lines")}
-    return {"project": project,
-            "ratings": [reliability, security, maintainability, explain_review(measures),
-                        coverage, duplication]}
+    doc = {"project": project,
+           "ratings": [reliability, security, maintainability, explain_review(measures),
+                       coverage, duplication]}
+    if by_language is not None:
+        if by_language:
+            doc["unanalyzed"] = unanalyzed(api, by_language)
+        else:
+            # Not "every language analysed": the measure document has no
+            # breakdown (0.7.0, or run without the size layer).
+            doc["unanalyzed"] = None
+            doc["unanalyzed_reason"] = ("the measure document has no summary.by_language "
+                                        "(measure.py 0.8.0+ with the size layer)")
+    return doc
 
 
 def main(argv=None):
@@ -255,6 +293,7 @@ def main(argv=None):
     parser.add_argument("--host", default=os.environ.get("SONAR_HOST_URL", "http://localhost:9000"))
     parser.add_argument("--project", required=True)
     parser.add_argument("--token-file")
+    parser.add_argument("--measure", help="measure.py JSON: report languages Sonar did not analyze")
     args = parser.parse_args(argv)
     token = os.environ.get("SONAR_TOKEN")
     if args.token_file:
@@ -263,7 +302,15 @@ def main(argv=None):
         sys.stderr.write("Нет токена: задайте SONAR_TOKEN или --token-file\n")
         return 2
     try:
-        doc = explain(Api(args.host, token), args.project)
+        by_language = None
+        if args.measure:
+            try:
+                measured = json.loads(Path(args.measure).read_text(encoding="utf-8"))
+                by_language = (measured.get("summary") or {}).get("by_language") or {}
+            except (OSError, ValueError, AttributeError) as exc:
+                sys.stderr.write("--measure %s не читается: %s\n" % (args.measure, exc))
+                return 2
+        doc = explain(Api(args.host, token), args.project, by_language)
     except RuntimeError as exc:
         sys.stderr.write("%s\n" % exc)
         return 1

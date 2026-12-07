@@ -57,9 +57,15 @@ python  5 nested `if`s     (function depth 5)  -> nesting=5   (correct only by c
 ruby    3 trailing-`if`s   (function depth 1)  -> nesting=3   (should be 1)
 lua     5 sequential `if`/`then`/`end`         -> nesting=5   (should be 1)
 js      flat / 5-deep                          -> 1 / 5       (correct when measured alone)
-c, c++, c#, java, go, kotlin, rust, swift,
+c, c++, c#, java, go, rust,
 scala, php, objective-c    flat / 5-deep       -> 1 / 5       (correct when measured alone)
+swift   `switch` with 4 cases, depth 1         -> nesting=6   (wrong even alone)
+kotlin  `when` with 3 branches, depth 1        -> nesting=5   (wrong even alone)
 ```
+
+Kotlin and Swift were on the "correct" line until the mobile probe (lizard 1.26.1, December 2026):
+each `case` and each `when` branch counts as one more level, in a file measured alone and in a batch
+alike (556 Kotlin and 1094 Swift functions agreed between the two runs). Their nesting stays `None`.
 
 "Measured alone" is the catch. Brace readers reset on `}`, but the counter is still carried from one
 file to the next, and after a file the reader gets wrong it starts too high. An ordinary typed React
@@ -229,6 +235,65 @@ to the latest stable release before measuring:
   and its enforcement must run one lizard. `--update-tools` changes the audit's lizard, not the
   guard's.
 
+## Platform linters — SwiftLint, detekt (`scripts/code_health/lint.py`)
+
+The `lint` layer runs a linter only where the repository configured it (`.swiftlint.yml`, a
+`detekt*.yml`) and on the version the repository pins: `realm/SwiftLint@X` in `Mintfile`; in
+`gradle/libs.versions.toml` the version of the detekt plugin entry, else the `detekt` key, else the
+only key containing `detekt` (`compose-rules-detekt` next to the tool's own key is ambiguous);
+else the Gradle plugin line. The repository's own config
+and baseline are used. This is close to the team's CI, not the same: detekt runs without a
+classpath, and only the baseline next to the chosen config is applied (other modules' baselines are
+listed in a reason note). `--install-missing`/`--update-tools` download the pinned version into
+`~/.local/share/code-health/tools/` (SwiftLint `portable_swiftlint.zip` on macOS; detekt-cli
+`-all.jar`, 1.x from GitHub releases, 2.x from Maven Central `dev.detekt:detekt-cli`). The download
+is checked against the publisher's checksum when there is one — Maven Central's `.sha1`, the
+sha256 `digest` GitHub gives release assets (SwiftLint 0.63.2 has one; detekt 1.23.8 predates
+them, so only the version check applies; the tool state says which in `checksum`: `sha1`,
+`sha256` or `not published`) — and used only after the binary reports that version.
+Nothing is written into the repository: reports, a relaxed config and the SwiftLint cache live in a
+temp directory.
+
+Verified runs, December 2026:
+
+```
+ios-apps     SwiftLint 0.63.2 (Mintfile)   13772 files, 0 violations, ~2 min
+hh-android   detekt 2.0.0-alpha.6          30837 files; 0 issues in source after the baseline,
+                                           76 outside it (test resources, .idea), ~2 min
+hh-android   detekt 1.23.8 (older HEAD)    592 issues after the baseline, ~150 s
+```
+
+What the run cannot see is said in the layer, never folded into a zero:
+
+- **detekt is always `partial`.** The CLI runs without the classpath, so rules that need type
+  resolution do not run, and rule sets from detekt plugins (ktlint wrapper, Compose rules, the
+  repository's own rules) are not in the jar — `config.validation` is turned off in a second config
+  so the CLI does not reject the file, and the skipped sections are listed in
+  `plugin_sections_not_run`. The CLI differs by major version: configs are joined with `,` in 1.x
+  and `:` in 2.x, the checkstyle report is `xml:` in 1.x and `checkstyle:` in 2.x, and 2.x writes
+  file names relative to its working directory. Other majors are refused with the version in the
+  reason.
+- **`--excludes` is matched differently by the two majors** (checked with both jars on a
+  repository that itself lives under a `build` folder): 1.x against the absolute path, so a bare
+  `**/build/**` dropped every file; 2.x against the path relative to its working directory. So 1.x
+  gets excludes anchored at the repository root, and 2.x runs with the repository root as its
+  working directory (it writes nothing there). A run that reports `number of kt files: 0` is
+  `not_measured`, not clean.
+- **SwiftLint that cannot read the config is `not_measured`.** With a broken `.swiftlint.yml`
+  SwiftLint exits 0 and lints with its defaults (`Falling back to default configuration` on
+  stderr); that result is not the repository's, so it is not reported. A violation count that
+  disagrees with the `Done linting!` summary, or 0 linted files, is not a clean result either.
+- **Android Lint and Periphery need a Gradle or Xcode build** and are named in `not_run`.
+- **Suppressions are counted next to the violations**: inline `swiftlint:disable…` and Kotlin
+  `@Suppress`/`@file:Suppress` per rule, and the entries of `detekt-baseline.xml` and
+  `lint-baseline.xml`. On ios-apps 0 violations sit next to 608 inline disables in 473 files,
+  166 of them `function_body_length`.
+
+Each issue in source code becomes a `lint_issue` finding (one per tool, rule and file, `hard` when
+the linter called any of them an error). `violations` and `by_rule` count source issues only;
+issues in tests, generated and excluded files are `outside_source` and `outside_source_by_rule`
+and are not findings.
+
 ## `madge --circular`
 
 `madge --circular <path>` **replaces** the dependency map in its output rather than adding cycle
@@ -354,6 +419,18 @@ extension cannot be added to `BRACE_EXT` without a probe row that passes.
 
 **What the probe changed.**
 
+- **Kotlin and Swift had their own grammar, and the generic one read most of it wrong.** The probe
+  above passed on `fun loadAll(...)` and `func loadAll(...)`, but a run on real code (the line after
+  every doc comment in hh-android and ios-apps) found the common shapes invisible: extension
+  functions `internal fun Long.moneyFormat(...) =`, `enum class Kind` (the name came out as `class`),
+  `val`/`let` properties, `object`, `protocol`, `extension`, Swift enum `case`, `init`. Now `.kt`
+  and `.swift` are tried first with `_mobile_declaration` (modifiers, then one keyword, then a rest
+  read per keyword); a Swift `switch` case ends in `:` and is not a declaration, a Kotlin `when`
+  branch has no keyword. Hit rate after a doc comment: Kotlin 4698 → 5952 of 6549 lines, Swift
+  1219 → 13265 of 14849. What is still missed is mostly not a declaration (a `when` branch, a
+  `// swiftlint:disable:next` line between the comment and the code) or a backticked name. Rows:
+  `MOBILE_SHAPES` and `MOBILE_NOT_DECLARATIONS` in `tests/test_comments.py`.
+
 - **C++ out-of-line member definitions were invisible.** `int Cache::load_all(int fd) {` — the
   ordinary shape of a definition whose declaration lives in the header — resolved to `{}`, so
   `.cpp`, `.cc`, `.hpp` and `.h` all reported measured zeros for their most common declaration.
@@ -391,11 +468,10 @@ languages — the extension resolves its ordinary declaration and these particul
 .h/.hpp   int cache_load(int fd);                        prototype, no body
 .cpp      template <typename T> T Cache<T>::get(int i) {  templated member definition
 .rs       impl Cache { / trait Loader {                   impl and trait blocks
-.kt       object Registry {                               Kotlin object declaration
 ```
 
 The prototype miss is deliberate and already pinned by
 `test_prototype_without_a_body_is_a_deliberate_miss`: `int f(void);` ends in `;` and is
 indistinguishable on that evidence from `throw makeError(x);`, so rejecting both is the accepted
-cost of rejecting the call-site false positives. The other three are unimplemented shapes; a
+cost of rejecting the call-site false positives. The other two are unimplemented shapes; a
 comment above one of them reaches `zero_coherence` or no bucket at all, never a wrong attribution.

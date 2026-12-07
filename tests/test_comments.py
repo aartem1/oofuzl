@@ -653,6 +653,73 @@ class BraceLanguageProbeTests(unittest.TestCase):
             with self.subTest(ext=ext):
                 self.assertEqual(CM.declarations(line + "\n", ext), {1: name})
 
+    # Declarations Kotlin and Swift code is made of beyond `fun`/`func`. A
+    # probe over every doc comment of hh-android and ios-apps found the
+    # declaration under 4698 of 6549 Kotlin and 1164 of 14748 Swift comments;
+    # these are the shapes that made up the rest. `enum class` resolved to
+    # the name `class`, a wrong attribution rather than a miss.
+    MOBILE_SHAPES = [
+        (".kt", "internal fun Long.moneyFormat(currency: CurrencyCode) =", "moneyFormat"),
+        (".kt", "fun <T> List<T>.second(): T {", "second"),
+        (".kt", "suspend fun <T : Any> load(id: T): T {", "load"),
+        (".kt", "enum class Kind {", "Kind"),
+        (".kt", "data class Vacancy(", "Vacancy"),
+        (".kt", "sealed interface State {", "State"),
+        (".kt", "object Registry {", "Registry"),
+        (".kt", "data object AuthByCode : NativeAuthErrorAction", "AuthByCode"),
+        (".kt", "val id: String,", "id"),
+        (".kt", "private var hideDescriptionError: Boolean", "hideDescriptionError"),
+        (".kt", "override val analyticsParams = Params()", "analyticsParams"),
+        (".kt", "const val MAX_COUNT = 5", "MAX_COUNT"),
+        (".kt", "typealias MT = MagritteThemeHolder", "MT"),
+        (".swift", "public let averageThresholdBidCents: Int?", "averageThresholdBidCents"),
+        (".swift", "static let module = Bundle(for: BundleFinder.self)", "module"),
+        (".swift", "private var shouldScrollToBottom = false {", "shouldScrollToBottom"),
+        (".swift", "case stepRegFork = \"step_reg_fork\"", "stepRegFork"),
+        (".swift", "case loaded(items: [Item])", "loaded"),
+        (".swift", "extension VacancyDraftContacts {", "VacancyDraftContacts"),
+        (".swift", "public actor Logging {", "Logging"),
+        (".swift", "public typealias Last<Input> = Map<Input>", "Last"),
+        (".swift", "public init(title: String) {", "init"),
+        (".swift", "final class Router: NSObject {", "Router"),
+        (".swift", "public struct Theme {", "Theme"),
+        (".swift", "public protocol Module: AnyObject {", "Module"),
+        (".swift", "public private(set) var items: [Item] = []", "items"),
+        (".kt", "internal open var title: String", "title"),
+        (".kt", "fun interface Clicker {", "Clicker"),
+        (".kt", "private fun interface Mapper<T> {", "Mapper"),
+    ]
+    # Lines that must not become declarations: a `when` branch, a call, a
+    # `switch` case, a local in a function body is fine but these are not.
+    MOBILE_NOT_DECLARATIONS = [
+        (".kt", "    authRepository.getAuthData().isEmpty() && wish.isLogged() -> clearUser()"),
+        (".kt", "companion object {"),
+        (".swift", "case .loaded:"),
+        (".swift", "case let .failed(error):"),
+        (".swift", "case someConstant:"),
+        (".swift", "static func == (lhs: Fragment, rhs: Fragment) -> Bool {"),
+        (".swift", "if case .activate = $0 {"),
+        # The keyword is known, the rest is not a name: the generic reader
+        # must not take a modifier for one.
+        (".swift", "public var (a, b) = pair"),
+    ]
+
+    def test_kotlin_and_swift_declaration_shapes_resolve_their_name(self):
+        for ext, line, name in self.MOBILE_SHAPES:
+            with self.subTest(line=line):
+                self.assertEqual(CM.declarations(line + "\n", ext), {1: name})
+
+    def test_kotlin_and_swift_non_declarations_stay_out(self):
+        for ext, line in self.MOBILE_NOT_DECLARATIONS:
+            with self.subTest(line=line):
+                self.assertEqual(CM.declarations(line + "\n", ext), {})
+
+    def test_the_new_keywords_do_not_change_other_languages(self):
+        # `let`/`var`/`val`/`case`/`object` are Kotlin/Swift declarations;
+        # in JS `let x = 1` and `case x:` stay what they were.
+        self.assertEqual(CM.declarations("let total = sum(items);\n", ".js"), {})
+        self.assertEqual(CM.declarations("case handle(x):\n", ".java"), {})
+
     def test_the_probe_covers_every_extension_in_brace_ext(self):
         """No extension may join `BRACE_EXT` without a probe row.
 

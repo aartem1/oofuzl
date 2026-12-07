@@ -1,15 +1,17 @@
 """Turn measured values into findings, and measured files into a summary."""
 
 import hashlib
+import os
 from collections import namedtuple
 
 from . import config as _config
+from . import discovery as _discovery
 
 # What a subject was measured at, against what it must stay under -- the
 # three numbers a rule check produces together, always used together.
 Measurement = namedtuple("Measurement", "metric value threshold")
 
-LAYER_NAMES = ("size", "dup", "imports", "dead", "churn", "derived", "comments")
+LAYER_NAMES = ("size", "dup", "imports", "dead", "churn", "derived", "comments", "lint")
 # `derived` reads `imports_layer["symbols"]` for symbol collisions, so
 # `imports` is a real dependency and not declaring it made
 # `measure.py --layers derived` yield no collisions at all -- which is
@@ -34,6 +36,10 @@ LAYER_TOOLS = {
     # `comments` reads files with the stdlib (`tokenize`, `ast`, and its own
     # brace scanner) and calls no external tool.
     "comments": (),
+    # `lint` provisions and probes SwiftLint and detekt itself, and only the
+    # ones the repository configured (`code_health/lint.py`); the document's
+    # `tools` block gets their states from there.
+    "lint": (),
 }
 
 
@@ -291,6 +297,38 @@ def comment_findings(layer):
     return out
 
 
+def lint_findings(layer):
+    """`lint_issue` findings: one per (tool, rule, file) from the platform
+    linters' own output, for files the audit counts as source.
+
+    Issues in tests, generated and excluded files carry `in_source: false`:
+    they stay in the layer's `by_rule` counts and are not findings. The id has
+    no line number, so it survives an edit above the issue; `level` is `hard`
+    when the linter rated any issue of the group an error.
+    """
+    groups = {}
+    for issue in layer.get("issues") or []:
+        if not issue.get("in_source"):
+            continue
+        key = (issue["tool"], issue["rule"], issue["file"])
+        groups.setdefault(key, []).append(issue)
+    out = []
+    for (tool, rule, file), rows in groups.items():
+        rows.sort(key=lambda r: (r.get("line") is None, r.get("line") or 0))
+        lines = [r["line"] for r in rows if r.get("line") is not None]
+        out.append({
+            "id": "lint_issue:%s:%s:%s" % (tool, rule, file),
+            "kind": "lint_issue", "layer": "L2",
+            "level": "hard" if any(r.get("severity") == "error" for r in rows) else "warn",
+            "subject": {"file": file, "tool": tool, "rule": rule},
+            "metric": "lint_issue", "value": len(rows), "threshold": None,
+            "evidence": {"lines": lines[:10], "message": rows[0].get("message"),
+                         "tool": tool, "rule": rule},
+        })
+    out.sort(key=lambda f: f["id"])
+    return out
+
+
 def cycle_findings(layer):
     out = []
     for cycle in layer.get("cycles", []):
@@ -333,8 +371,17 @@ def build_summary(layer, inventory, cfg):
             "loc_pct": round(cut_loc / loc * 100, 1) if loc else 0.0,
         }
 
+    by_language = {}
+    for row in files:
+        language = _discovery.LANGUAGE_BY_EXT.get(os.path.splitext(row["path"])[1])
+        if language:
+            entry = by_language.setdefault(language, {"files": 0, "loc": 0})
+            entry["files"] += 1
+            entry["loc"] += row["lines"]
+
     test_files = layer.get("test_files", [])
     return {
+        "by_language": by_language,
         "files": len(files),
         "loc": loc,
         "tokens_total": tokens_total,

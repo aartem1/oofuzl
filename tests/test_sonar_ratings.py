@@ -151,5 +151,55 @@ class DebtAndReviewTests(unittest.TestCase):
         self.assertEqual([R.letter(v) for v in ("1.0", "3", "5.0", None)], ["A", "C", "E", None])
 
 
+class LanguagesApi(FakeApi):
+    def __init__(self, keys):
+        super().__init__({})
+        self.keys = keys
+
+    def get(self, path, **params):
+        if path == "/api/languages/list":
+            return {"languages": [{"key": k, "name": k} for k in self.keys]}
+        return super().get(path, **params)
+
+
+class UnanalyzedLanguageTests(unittest.TestCase):
+    """Community Build has no Swift analyzer: on ios-apps it saw only json
+    and yaml and still answered A on every rating."""
+
+    BY_LANGUAGE = {"swift": {"files": 90, "loc": 9000},
+                   "python": {"files": 5, "loc": 500},
+                   "javascript": {"files": 5, "loc": 500}}
+
+    def test_languages_sonar_cannot_analyze_are_listed_with_their_share(self):
+        doc = R.explain(LanguagesApi(["py", "ts", "json"]), P, self.BY_LANGUAGE)
+        self.assertEqual(doc["unanalyzed"],
+                         [{"language": "swift", "files": 90, "loc": 9000, "share": 0.9}])
+
+    def test_every_language_analyzed_gives_an_empty_list(self):
+        doc = R.explain(LanguagesApi(["py", "js", "swift"]), P, self.BY_LANGUAGE)
+        self.assertEqual(doc["unanalyzed"], [])
+
+    def test_without_a_measure_file_nothing_is_claimed(self):
+        self.assertNotIn("unanalyzed", R.explain(LanguagesApi([]), P))
+
+    def test_a_measure_file_without_languages_is_unknown_not_empty(self):
+        # measure.json from 0.7.0, or run without the size layer: an empty
+        # list would read as "Sonar analysed everything".
+        doc = R.explain(LanguagesApi(["py"]), P, {})
+        self.assertIsNone(doc["unanalyzed"])
+        self.assertIn("by_language", doc["unanalyzed_reason"])
+
+    def test_an_unreadable_measure_file_is_a_usage_error(self):
+        import os
+        import tempfile
+        bad = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        bad.write("{not json")
+        bad.close()
+        self.addCleanup(os.unlink, bad.name)
+        os.environ["SONAR_TOKEN"] = "t"
+        self.addCleanup(os.environ.pop, "SONAR_TOKEN")
+        self.assertEqual(R.main(["--project", P, "--measure", bad.name]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

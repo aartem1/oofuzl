@@ -22,6 +22,7 @@ from code_health import discovery as D       # noqa: E402
 from code_health import dup as DUP           # noqa: E402
 from code_health import externals as EX      # noqa: E402
 from code_health import findings as F        # noqa: E402
+from code_health import lint as LINT         # noqa: E402
 from code_health import pyast as PA          # noqa: E402
 from code_health import sizes as S           # noqa: E402
 
@@ -111,9 +112,11 @@ def build_document(args):
         js = EX.run_madge(repo_root, list(inventory.source), tools["madge"])
         _merge_js_imports(layers["imports"], js)
         all_findings.extend(F.cycle_findings(layers["imports"]))
+        _note_uncovered(layers["imports"], inventory, "no import graph")
     if "dead" in wanted:
         layers["dead"] = EX.run_dead(repo_root, inventory,
                                      {"vulture": tools["vulture"]})
+        _note_uncovered(layers["dead"], inventory, "no dead-code tool")
         all_findings.extend(F.dead_findings(layers["dead"]))
     if "derived" in wanted:
         layers["derived"] = DV.measure_derived(
@@ -122,6 +125,12 @@ def build_document(args):
     if "comments" in wanted:
         layers["comments"] = CM.measure_comments(repo_root, inventory, cfg)
         all_findings.extend(F.comment_findings(layers["comments"]))
+    if "lint" in wanted:
+        layers["lint"], lint_tools = LINT.measure_lint(
+            repo_root, inventory,
+            install_missing=args.install_missing or args.update_tools)
+        tools.update(lint_tools)
+        all_findings.extend(F.lint_findings(layers["lint"]))
 
     return {
         "schema": 1,
@@ -230,6 +239,34 @@ def tool_changes_note(changes):
 
 def _numeric(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+# Languages these layers have their own reason for: Python is read by the
+# `ast` pass and vulture, JavaScript by madge (and knip's absence is named).
+_OWN_REASON = frozenset({"python", "javascript"})
+
+
+def _note_uncovered(layer, inventory, what):
+    """Name the code languages a layer cannot read, and stop it claiming
+    `measured` for the repository.
+
+    hh-android: 20267 Kotlin files and 32 Python scripts. The Python pass ran,
+    so `imports` and `dead` reported `measured` and said nothing about Kotlin
+    -- a clean result for code nobody read.
+    """
+    counts = D.languages_of(inventory.source)
+    missing = {lang: n for lang, n in sorted(counts.items())
+               if lang not in _OWN_REASON
+               and lang not in (layer.get("languages_measured") or [])}
+    if not missing:
+        return layer
+    layer["languages_not_measured"] = missing
+    note = "%s for %s" % (what, ", ".join(
+        "%s (%d file%s)" % (lang, n, "" if n == 1 else "s") for lang, n in missing.items()))
+    layer["reason"] = "; ".join(x for x in (layer.get("reason"), note) if x)
+    if layer.get("status") == "measured":
+        layer["status"] = "partial"
+    return layer
 
 
 def _merge_js_imports(imports_layer, js):

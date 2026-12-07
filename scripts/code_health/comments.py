@@ -665,9 +665,75 @@ def _is_statement(line):
     return code.endswith((";", ":"))
 
 
-def declarations_brace(text):
+# Kotlin and Swift: modifiers, then one declaration keyword, then a rest the
+# keyword knows how to read. Modifiers are greedy and backtrack, so
+# `enum class Kind` reads `enum` as a modifier of `class` (the generic form
+# above took `class` for the name) while Swift's `enum Kind` keeps `enum` as
+# the keyword. Probe rows: `MOBILE_SHAPES` in tests/test_comments.py.
+_MOBILE_DECL = re.compile(
+    r"^[^\S\n]*(?:@[\w.]+(?:\([^)]*\))?[^\S\n]+)*"
+    r"(?:(?:public|private|internal|protected|fileprivate|open|final|override"
+    r"|abstract|sealed|data|enum|annotation|inner|inline|value|suspend|const"
+    r"|lateinit|tailrec|operator|infix|external|static|class|mutating"
+    r"|nonmutating|lazy|weak|unowned|dynamic|convenience|required|indirect"
+    r"|nonisolated|expect|actual)(?:\([^)\n]*\))?[^\S\n]+)*"
+    r"(fun|func|class|interface|object|struct|enum|protocol|extension|actor"
+    r"|typealias|val|var|let|case|init|deinit)\b(.*)$")
+_MOBILE_FUNCTION = re.compile(
+    r"^[^\S\n]*(?:<.*?>[^\S\n]*)?(?:[A-Za-z_][\w.<>?, *]*?\.)?"
+    r"([A-Za-z_]\w*)[^\S\n]*[(<]")
+_MOBILE_TYPE = re.compile(r"^[^\S\n]+([A-Za-z_]\w*)")
+_MOBILE_PROPERTY = re.compile(
+    r"^[^\S\n]+(?:<.*?>[^\S\n]*)?(?:[A-Za-z_][\w.<>?]*?\.)?"
+    r"([A-Za-z_]\w*)[^\S\n]*(?:[:=,{]|$)")
+_MOBILE_CASE = re.compile(r"^[^\S\n]+([A-Za-z_]\w*)[^\S\n]*(?:[=(,]|$)")
+MOBILE_EXT = frozenset({".kt", ".swift"})
+
+
+def _mobile_declaration(line, ext):
+    """The declared name on a Kotlin/Swift line; "" when the line starts
+    with a declaration keyword whose name this reader cannot take (the
+    generic reader would take a modifier for it); None otherwise."""
+    match = _MOBILE_DECL.match(line)
+    if not match:
+        return None
+    name = _mobile_name(match, line, ext)
+    if name is None and match.group(1) == "case":
+        # `case .loaded:` is a switch branch, not a declaration at all.
+        return None
+    return name or ""
+
+
+def _mobile_name(match, line, ext):
+    keyword, rest = match.group(1), match.group(2)
+    if keyword in ("init", "deinit"):
+        return keyword if re.match(r"^[?!]?[^\S\n]*[(<{]", rest) else None
+    if keyword == "fun" and re.match(r"^[^\S\n]+interface\b", rest):
+        # Kotlin's `fun interface Clicker {`: a type, not a function.
+        found = _MOBILE_TYPE.match(rest.split("interface", 1)[1])
+    elif keyword in ("fun", "func"):
+        found = _MOBILE_FUNCTION.match(rest)
+    elif keyword in ("val", "var", "let"):
+        found = _MOBILE_PROPERTY.match(rest)
+    elif keyword == "case":
+        # A Swift enum case; a `switch` case ends in `:` and is not one.
+        if ext != ".swift" or line.split("//", 1)[0].rstrip().endswith(":"):
+            return None
+        found = _MOBILE_CASE.match(rest)
+    else:
+        found = _MOBILE_TYPE.match(rest)
+    return found.group(1) if found else None
+
+
+def declarations_brace(text, ext=None):
     out = {}
     for number, line in enumerate(text.splitlines(), start=1):
+        if ext in MOBILE_EXT:
+            name = _mobile_declaration(line, ext)
+            if name:
+                out[number] = name
+            if name is not None:
+                continue
         match = _KEYWORD_DECL.match(line) or _ARROW_DECL.match(line)
         typed = match is None
         if typed:
@@ -687,7 +753,7 @@ def declarations(text, ext):
     if ext == ".py":
         return declarations_python(text)
     if ext in BRACE_EXT:
-        return declarations_brace(text)
+        return declarations_brace(text, ext)
     return {}
 
 

@@ -30,12 +30,28 @@ DEFAULTS = {
         "**/.ruff_cache/**", "**/.worktrees/**",
         # Vendored and generated files nobody edits by hand.
         "**/.yarn/**", "**/coverage/**", "**/*.min.js",
+        # Mobile dependencies and build output: CocoaPods, Carthage, binary
+        # frameworks' headers, Xcode and SwiftPM build folders, Gradle caches.
+        "**/Pods/**", "**/Carthage/**", "**/*.xcframework/**",
+        "**/*.framework/**", "**/DerivedData/**", "**/.build/**",
+        "**/.gradle/**",
+        # IDE settings; IntelliJ file templates are `.kt` with `${NAME}`.
+        "**/.idea/**",
     ],
     "tests": [
         "**/tests/**", "**/test/**", "**/spec/**", "**/__tests__/**",
         "**/test_*.py", "**/*_test.py", "**/*_test.go",
         "**/*.test.ts", "**/*.test.tsx", "**/*.test.js", "**/*.test.jsx",
         "**/*.spec.ts", "**/*.spec.tsx", "**/*.spec.js", "**/*.spec.jsx",
+        # Gradle: instrumented tests and test fixtures. Xcode and SwiftPM:
+        # test targets (`Tests`, `UITests`, `ButtonTests`). Tuist: the
+        # `Testing` target that holds a module's test doubles. The Xcode names
+        # apply to Swift and Objective-C only: `AbTests/index.ts` is code.
+        "**/androidTest/**", "**/testFixtures/**",
+        "**/*Tests/**/*.swift", "**/*Tests/**/*.m", "**/*Tests/**/*.mm",
+        "**/*Tests/**/*.h",
+        "**/Testing/**/*.swift", "**/Testing/**/*.m", "**/Testing/**/*.mm",
+        "**/Testing/**/*.h",
     ],
     "churn_window_days": 180,
     "chars_per_token": 4,

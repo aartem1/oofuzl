@@ -67,6 +67,7 @@ Codex reads the same repository through [`.agents/plugins/marketplace.json`](.ag
 |---|---|---|---|
 | L1 Sonar | a dedicated quality profile forked from `Sonar way` | reliability, security, coverage, maintainability rating, cognitive complexity | `audit` (required) and `fix` for rating groups |
 | L2 local | `lizard`, `jscpd`, `madge`, `vulture`, `git`, a Python AST pass, `tokenize` and a brace-comment scanner, direct file reads | size, token cost, cyclomatic complexity, parameters, nesting, exact and near-duplicate clones, import cycles, dead code, comment noise, churn | all three — **the only layer `guard` uses** |
+| L2 platform linters | SwiftLint, detekt — the version and config the repository pins | the repository's own linter issues, inline suppressions, baselines | `audit` only |
 | L3 derived | this plugin's own code over L2 | churn × complexity hotspots, symbol-name collisions, edit fan-out | `audit` only |
 
 **L1 is required for `audit`.** Reliability, security, coverage, maintainability rating and

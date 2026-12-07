@@ -217,8 +217,17 @@ guessing.
 
 ```bash
 SONAR_TOKEN="$(cat <token_file>)" python3 <plugin-root>/scripts/sonar_ratings.py \
-  --host <host> --project <project-key> > <tmp>/ratings.json
+  --host <host> --project <project-key> --measure <tmp>/measure.json > <tmp>/ratings.json
 ```
+
+`--measure` adds `unanalyzed`: the repository's languages the server has no analyzer for, with
+files, lines and `share` of the code (from `summary.by_language`). Community Build has no Swift,
+C, C++ or Objective-C: on an iOS repository it reads json and yaml and answers A on every rating.
+When `unanalyzed` is not empty, every Sonar row of the Scorecard names those languages and their
+share («Sonar не анализирует swift — 98 % кода; оценки относятся к остальным 2 %»), and a rating
+over less than half of the code is never reported as the repository's rating. That is not a
+failed Sonar step — the audit goes on; the local layers and the platform linters are what measured
+that code.
 
 For reliability, security, maintainability, security review, coverage and duplication it gives the
 letter (or percent), the issues that set it (`driven_by`: the letter is the worst severity present,
@@ -257,6 +266,7 @@ for priority and grouping judgment, plus this mapping (DESIGN §8):
 | `dead_symbol` | the owning module/package, never repo-wide | "24 unreferenced helpers in `legacy/`" — capped at `P2` |
 | Sonar reliability/security issues | rule + subsystem | "3 blocker null-deref issues in the payment module" |
 | `comment_noise` | subsystem/directory | "31 files carrying commented-out code under `legacy/`" — capped at `P2` |
+| `lint_issue` | rule + module (below) | "detekt `LongMethod` in 14 files of `features/vacancy`" |
 | `hotspot`, `edit_fanout`, `symbol_collision` | **never their own group** | they re-rank the groups above and appear as evidence inside that group's `why` |
 
 A `comment_noise` finding's `evidence.zero_coherence` lists comments that share
@@ -269,6 +279,16 @@ other finding, ignore the entry. This is the same rule already in force for
 `hotspot`, `edit_fanout` and `symbol_collision`: a group made only of
 re-ranking findings is forbidden (`<plugin-root>/references/ledger.md`,
 "Re-ranking findings").
+
+A `lint_issue` comes from the repository's own linter (SwiftLint, detekt) run with its own config
+and baseline, so the team already agreed it is a problem: it is not re-judged, only grouped. When
+the same function also carries a `function_too_long`/`function_too_complex` finding, they are one
+group, not two.
+
+**Subsystem** in a multi-module repository is the build module, not the top directory: the
+nearest directory with `build.gradle(.kts)` on Android, with `Package.swift` or `Project.swift`
+(Tuist) on iOS. On hh-android `features/` alone holds hundreds of Gradle modules; a group named
+after `features/` names nothing a person owns.
 
 **Parameter-set clustering** for `too_many_params`: `measure.py`'s Python `ast` pass emits each
 function's ordered parameter-name tuple; group functions by Jaccard ≥ 0.6 over their parameter-name
@@ -284,6 +304,9 @@ high-complexity or high-coupling code that is costly/risky to change; meaningful
 maintainability clusters; coverage gaps around risky/central behavior; low-value stylistic smells.
 State what share of findings comes from rules representing no engineering decision (generated code,
 syntax-modernization rules) so the headline count is not mistaken for actionable work.
+`summary.skipped.generated` counts files the measurer left out because a generator header says so
+(SwiftGen, Sourcery, `// Generated`, `@generated`, `DO NOT EDIT`); name it in the noise accounting
+when it is not zero.
 
 ### Group identity: `gid` vs. label
 
@@ -346,7 +369,8 @@ back to the old budget, that just drops one of those silently.
 2. **Repository health** — one-line verdict based on overall findings/metrics, plus quality-gate
    status, analyzed revision/time, and whether Sonar was reused or freshly scanned.
 3. **Scorecard** — Reliability, Security, Maintainability, Complexity, Duplication, Coverage, plus
-   **Size**, **Token cost**, **Churn** and **Comment noise**. Every row carries a plain-language
+   **Size**, **Token cost**, **Churn**, **Comment noise** and, when `layers.lint` is not
+   `not_measured` for lack of a config, **Platform linters**. Every row carries a plain-language
    status. Sonar rows are always measured (the audit stops otherwise); Coverage without a runnable
    coverage command says so in words. Cognitive complexity comes from Sonar, CCN from `lizard`,
    each under its own name.
@@ -370,6 +394,13 @@ back to the old budget, that just drops one of those silently.
    - `not_measured` — say so with the reason. A repository written entirely in a language with no
      reader here produces this, and the honest row is "not measured", never "no comment noise
      found".
+
+   **The Platform linters row** reads `layers.lint`: per linter in `linters` — version, `ran`,
+   `violations` and the top rules of `by_rule`, or its `reason` when it did not run; `not_run`
+   (Android Lint, Periphery need a build) verbatim; and `suppressions` next to the violations, because
+   "0 violations" beside 165 `function_body_length` disables describes the disables, not the code:
+   `files_with_inline`, the top rules of `inline`, and each baseline's `entries`. detekt is always
+   `partial` (no type resolution, plugin rule sets not run) — say which rule sets were skipped.
 
    A `0` from a `not_measured` layer, and a `null` `evidence.commented_out`, are never reported as
    "clean" — that is the same defect this skill refuses for coverage and for JS/TS dead code.

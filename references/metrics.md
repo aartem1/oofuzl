@@ -73,6 +73,7 @@ written down.
 | `dead_symbol` | `dead` |
 | `comment_noise` | `comments` |
 | `symbol_collision` | `derived` |
+| `lint_issue` | `lint` |
 
 `hotspot` and `edit_fanout` are not finding kinds: `measure.py` reports them as values in
 `layers.derived` (`hotspots`, `edit_fanout`), and a group cites them as evidence.

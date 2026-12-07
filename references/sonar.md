@@ -50,6 +50,12 @@ measuring; do not repeat its steps by hand.
    cached one is used; with nothing cached the audit stops. The bundled language analyzers ship with
    the server image, so upgrading the image upgrades them; no separate plugin installs.
 
+   Community Build has no Swift, Objective-C, C or C++ analyzer (`/api/languages/list`). On
+   ios-apps a scan read json and yaml only and answered A on every rating. `sonar_ratings.py
+   --measure <measure.json>` lists such languages in `unanalyzed` with their share of the code, and
+   the report names them in every Sonar row; the audit continues, since the local layers and the
+   platform linters measured that code.
+
 ## Authentication
 
 - Default URL: `http://localhost:9000`, unless an existing local instance uses another explicit URL.
