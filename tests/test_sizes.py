@@ -221,5 +221,120 @@ class NestingSourceTests(unittest.TestCase):
         self.assertEqual(layer["nesting_source"]["not_measured"], 1)
 
 
+def _scan_func(name, start, end, nesting, **extra):
+    row = {"kind": "function_declaration", "name": name, "start_line": start,
+           "body_line": start, "end_line": end, "nesting": nesting,
+           "parse_error": False, "nloc": end - start + 1, "ccn": 2, "token": 30, "param": 1}
+    row.update(extra)
+    return row
+
+
+KOTLIN_SOURCE = (
+    "class Box {\n"
+    "    fun render(items: List<Int>) {\n"
+    "        items.forEach { if (it > 0) { println(it) } }\n"
+    "    }\n"
+    "    val size: Int get() = 1\n"
+    "}\n"
+)
+SWIFT_SOURCE = (
+    "func shown(x: Int) {\n"
+    "    if x > 0 { print(x) }\n"
+    "}\n"
+    "\n"
+    "func hidden() {\n"
+    "    print(1)\n"
+    "}\n"
+)
+
+
+@unittest.skipUnless(S.resolve_lizard(), "lizard not installed")
+class ScanMergeTests(unittest.TestCase):
+    """`measure_sizes(scan=...)`: Kotlin rows from the tree-sitter scan, Swift
+    nesting joined to lizard's rows by (file, start line). The scan is
+    written by hand; its real output is checked in test_ts_scan.py."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.cfg = C.load_config(self.root)
+        (self.root / "Box.kt").write_text(KOTLIN_SOURCE, encoding="utf-8")
+        (self.root / "Shown.swift").write_text(SWIFT_SOURCE, encoding="utf-8")
+
+    def measure(self, scan, files=("Box.kt", "Shown.swift")):
+        return S.measure_sizes(self.root, _Inv(list(files)), self.cfg, scan=scan)
+
+    def test_without_a_scan_lizard_rows_stay_and_nesting_is_none(self):
+        layer = self.measure(None)
+        self.assertTrue(layer["functions"])
+        self.assertTrue(all(r["nesting"] is None for r in layer["functions"]))
+        self.assertNotIn("kotlin_rows", layer["nesting_source"])
+
+    def test_kotlin_rows_are_built_from_the_scan_with_every_field(self):
+        scan = {"Box.kt": {"file": "Box.kt", "functions": [
+            _scan_func("render", 2, 4, 1, nloc=3, ccn=3, token=21, param=1),
+            _scan_func(None, 5, 5, 0, kind="getter", nloc=1, ccn=1, token=7, param=0),
+        ]}}
+        rows = [r for r in self.measure(scan)["functions"] if r["filename"] == "Box.kt"]
+        self.assertEqual([r["function_name"] for r in rows], ["render", "get"])
+        render = rows[0]
+        self.assertEqual(set(render), set(S.FUNC_FIELDS))
+        self.assertEqual((render["nloc"], render["ccn"], render["token"], render["param"]),
+                         (3, 3, 21, 1))
+        self.assertEqual((render["start_line"], render["end_line"], render["length"]), (2, 4, 3))
+        self.assertEqual(render["location"], "render@2-4@Box.kt")
+        self.assertEqual(render["long_name"], "render")
+        self.assertEqual(render["nesting"], 1)
+        # lizard's own rows for the file (its "(anonymous)" lambda) are gone.
+        self.assertNotIn("(anonymous)", [r["function_name"] for r in rows])
+
+    def test_kotlin_function_with_a_parse_error_has_no_nesting(self):
+        scan = {"Box.kt": {"file": "Box.kt", "functions": [
+            _scan_func("render", 2, 4, 5, parse_error=True),
+            _scan_func("ok", 5, 5, 3)]}}
+        layer = self.measure(scan, files=["Box.kt"])
+        self.assertEqual([r["nesting"] for r in layer["functions"]], [None, 3])
+        self.assertEqual(layer["nesting_source"]["parse_error_functions"], 1)
+        self.assertEqual(layer["nesting_source"]["kotlin_rows"], 2)
+
+    def test_kotlin_file_the_scan_lacks_keeps_lizard_rows_without_nesting(self):
+        for scan in ({}, {"Box.kt": {"file": "Box.kt", "error": "unreadable"}}):
+            layer = self.measure(scan, files=["Box.kt"])
+            self.assertTrue(layer["functions"])
+            self.assertTrue(all(r["nesting"] is None for r in layer["functions"]))
+            self.assertEqual(layer["nesting_source"]["kotlin_rows"], 0)
+            self.assertEqual(layer["nesting_source"]["not_measured"], len(layer["functions"]))
+
+    def test_swift_rows_stay_lizards_and_take_nesting_by_start_line(self):
+        scan = {"Shown.swift": {"file": "Shown.swift", "functions": [
+            _scan_func("shown", 1, 3, 4)]}}
+        layer = self.measure(scan, files=["Shown.swift"])
+        by_name = {r["function_name"]: r for r in layer["functions"]}
+        self.assertEqual(by_name["shown"]["nesting"], 4)
+        self.assertEqual(by_name["shown"]["location"], "shown@1-3@Shown.swift")
+        self.assertIsNone(by_name["hidden"]["nesting"])
+        self.assertEqual(layer["nesting_source"]["swift_matched"], 1)
+        self.assertEqual(layer["nesting_source"]["swift_unmatched"], 1)
+
+    def test_swift_function_with_a_parse_error_has_no_nesting(self):
+        scan = {"Shown.swift": {"file": "Shown.swift", "functions": [
+            _scan_func("shown", 1, 3, 5, parse_error=True)]}}
+        layer = self.measure(scan, files=["Shown.swift"])
+        row = [r for r in layer["functions"] if r["function_name"] == "shown"][0]
+        self.assertIsNone(row["nesting"])
+        self.assertEqual(layer["nesting_source"]["swift_matched"], 1)
+        self.assertEqual(layer["nesting_source"]["parse_error_functions"], 1)
+
+    def test_python_keys_of_nesting_source_survive_a_scan(self):
+        (self.root / "flat.py").write_text("def flat(x):\n    return x\n", encoding="utf-8")
+        scan = {"Box.kt": {"file": "Box.kt", "functions": [_scan_func("render", 2, 4, 1)]}}
+        layer = self.measure(scan, files=["flat.py", "Box.kt"])
+        source = layer["nesting_source"]
+        self.assertEqual(source["python_matched"], 1)
+        self.assertEqual(source["python_unmatched"], 0)
+        self.assertEqual(source["not_measured"], 0)
+        self.assertEqual(
+            [r["nesting"] for r in layer["functions"] if r["filename"] == "flat.py"], [0])
+
+
 if __name__ == "__main__":
     unittest.main()

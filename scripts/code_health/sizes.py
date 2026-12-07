@@ -231,8 +231,92 @@ def _apply_destructured_params(repo_root, functions):
                                            row["param"])
 
 
-def measure_sizes(repo_root, inventory, cfg, include_tests=False):
-    """The layers.size object. Always returns a status; never raises."""
+KOTLIN_EXT = {".kt", ".kts"}
+SWIFT_EXT = {".swift"}
+# Kotlin members that have no name of their own in the grammar.
+_KOTLIN_UNNAMED = {"getter": "get", "setter": "set", "anonymous_initializer": "init",
+                   "secondary_constructor": "constructor", "anonymous_function": "(anonymous)"}
+
+
+def _scan_function_row(rel, func):
+    """A `FUNC_FIELDS` row from one function of a tree-sitter scan (Kotlin)."""
+    name = func.get("name") or _KOTLIN_UNNAMED.get(func.get("kind"), "(anonymous)")
+    start, end = func["start_line"], func["end_line"]
+    return {
+        "nloc": func["nloc"], "ccn": func["ccn"], "token": func["token"],
+        "param": func["param"], "length": end - start + 1,
+        "location": "%s@%d-%d@%s" % (name, start, end, rel),
+        "filename": rel, "function_name": name, "long_name": name,
+        "start_line": start, "end_line": end,
+        "nesting": None if func.get("parse_error") else func.get("nesting"),
+    }
+
+
+def _apply_scan(functions, targets, scan):
+    """Merge a tree-sitter scan (`treesitter.scan`) into lizard's rows.
+
+    Kotlin: lizard's rows for a scanned file are dropped and rebuilt from the
+    scan -- lizard reports lambdas as functions and often gets the end of an
+    expression-bodied function wrong. A Kotlin file the scan does not hold
+    keeps its lizard rows, `nesting` None.
+    Swift: lizard's rows stay; `nesting` comes from the scan function that
+    starts on the same line, None when there is none.
+    A scan function with a parse error has `nesting` None.
+
+    Returns `(rows, summary)`; `summary` holds `kotlin_rows`, `swift_matched`,
+    `swift_unmatched` (rows with a scan match / without), `parse_error_functions`
+    (rows of either language whose scan function has a parse error) and
+    `not_measured` (the rows no scan language covers).
+    """
+    def usable(rel):
+        row = scan.get(rel)
+        return row if row is not None and "error" not in row else None
+
+    kotlin_files = []
+    for rel in targets:
+        if os.path.splitext(rel)[1] in KOTLIN_EXT and usable(rel) and rel not in kotlin_files:
+            kotlin_files.append(rel)
+    scanned = set(kotlin_files)
+
+    swift_by_key = {}
+    for rel in dict.fromkeys(targets):
+        row = usable(rel) if os.path.splitext(rel)[1] in SWIFT_EXT else None
+        for func in (row or {}).get("functions", []):
+            swift_by_key.setdefault((rel, func["start_line"]), func)
+
+    summary = {"kotlin_rows": 0, "swift_matched": 0, "swift_unmatched": 0,
+               "parse_error_functions": 0, "not_measured": 0}
+    rows = []
+    for row in functions:
+        ext = os.path.splitext(row["filename"])[1]
+        if ext in KOTLIN_EXT and row["filename"] in scanned:
+            continue
+        if ext in SWIFT_EXT:
+            func = swift_by_key.get((row["filename"], row["start_line"]))
+            if func is None:
+                row["nesting"] = None
+                summary["swift_unmatched"] += 1
+            else:
+                row["nesting"] = None if func.get("parse_error") else func.get("nesting")
+                summary["swift_matched"] += 1
+                summary["parse_error_functions"] += bool(func.get("parse_error"))
+        elif ext != ".py":
+            summary["not_measured"] += 1
+        rows.append(row)
+    for rel in kotlin_files:
+        for func in scan[rel].get("functions", []):
+            rows.append(_scan_function_row(rel, func))
+            summary["kotlin_rows"] += 1
+            summary["parse_error_functions"] += bool(func.get("parse_error"))
+    return rows, summary
+
+
+def measure_sizes(repo_root, inventory, cfg, include_tests=False, scan=None):
+    """The layers.size object. Always returns a status; never raises.
+
+    `scan` is `treesitter.scan`'s rows by file, or None: without it Kotlin and
+    Swift rows are lizard's, with `nesting` None.
+    """
     targets = list(inventory.source)
     if include_tests:
         targets += list(inventory.tests)
@@ -258,6 +342,9 @@ def measure_sizes(repo_root, inventory, cfg, include_tests=False):
         layer["functions"] = parse_lizard_csv(text)
         _apply_destructured_params(repo_root, layer["functions"])
         layer["nesting_source"] = _apply_nesting_source(repo_root, layer["functions"], targets)
+        if scan is not None:
+            layer["functions"], summary = _apply_scan(layer["functions"], targets, scan)
+            layer["nesting_source"].update(summary)
     except (LizardOutputError, OSError) as exc:
         layer["status"] = "partial"
         layer["reason"] = "lizard failed: %s" % exc
