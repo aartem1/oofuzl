@@ -814,17 +814,25 @@ def measure_suppressions(repo_root, inventory, tracked):
 
 # ------------------------------------------------------------------------- layer
 
-def measure_lint(repo_root, inventory, install_missing=False, tracked=None):
+def measure_lint(repo_root, inventory, install_missing=False, tracked=None, build=False,
+                 builder=None):
     """`(layer, tools)`: the `lint` layer document and the tool states of the
-    linters the repository configured (merged into the document's `tools`)."""
+    linters the repository configured (merged into the document's `tools`).
+    With `build`, Android Lint and Periphery run in a temporary clone
+    (`code_health/build.py`); without it they are named in `not_run`."""
     tracked = list(_tracked(repo_root) if tracked is None else tracked)
     found = detect(repo_root, tracked)
     not_run = []
-    if found["android_lint"]:
-        not_run.append(ANDROID_LINT_REASON)
-    if found["periphery"]:
-        not_run.append(PERIPHERY_REASON)
-    if not (found["swiftlint"] or found["detekt"]):
+    if not build:
+        if found["android_lint"]:
+            not_run.append(ANDROID_LINT_REASON)
+        if found["periphery"]:
+            not_run.append(PERIPHERY_REASON)
+    built = {}
+    if build and (found["android_lint"] or found["periphery"]):
+        from . import build as _build
+        built = (builder or _build.measure_build)(repo_root, tracked, found)
+    if not (found["swiftlint"] or found["detekt"] or built):
         if not not_run:
             return {"status": "not_measured", "reason": NO_LINTER_REASON,
                     "linters": {}, "not_run": [], "issues": []}, {}
@@ -846,6 +854,11 @@ def measure_lint(repo_root, inventory, install_missing=False, tracked=None):
         tools["detekt"] = state
         linters["detekt"], more = run_detekt(repo_root, state, found["detekt"])
         issues.extend(more)
+    for name, (doc, more) in sorted(built.items()):
+        linters[name] = doc
+        issues.extend(more)
+        if doc.get("ran") and doc.get("version"):
+            tools[name] = _state(True, doc["version"], None, doc.get("source"))
 
     source = set(inventory.source)
     for issue in issues:

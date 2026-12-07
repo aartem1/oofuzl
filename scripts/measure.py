@@ -23,8 +23,10 @@ from code_health import dup as DUP           # noqa: E402
 from code_health import externals as EX      # noqa: E402
 from code_health import findings as F        # noqa: E402
 from code_health import lint as LINT         # noqa: E402
+from code_health import mobile as MOB        # noqa: E402
 from code_health import pyast as PA          # noqa: E402
 from code_health import sizes as S           # noqa: E402
+from code_health import treesitter as TS     # noqa: E402
 
 
 def _git(repo_root, *args):
@@ -57,6 +59,10 @@ def parse_args(argv=None):
                         help="move every tool the layers need to its latest stable release "
                              "(registry lookup, bounded timeout; implies --install-missing); "
                              "the pinned versions stay the fallback when the registry fails")
+    parser.add_argument("--build", action="store_true",
+                        help="build the project in a temporary clone and run the linters that "
+                             "need a build: Android Lint (Gradle), Periphery (Xcode); minutes "
+                             "to an hour")
     parser.add_argument("--out")
     parser.add_argument("--history", metavar="FILE",
                         help="compare with the last line of FILE, then append this run's line")
@@ -91,8 +97,11 @@ def build_document(args):
                       install_missing=args.install_missing or args.update_tools,
                       update=args.update_tools)
 
+    scan, scan_reason = _scan_mobile(repo_root, inventory, wanted, tools,
+                                     args.install_missing or args.update_tools)
+
     if "size" in wanted:
-        layers["size"] = S.measure_sizes(repo_root, inventory, cfg)
+        layers["size"] = S.measure_sizes(repo_root, inventory, cfg, scan=scan)
         all_findings.extend(F.size_findings(layers["size"], cfg))
     if "churn" in wanted:
         present = set(inventory.source) | set(inventory.tests)
@@ -111,12 +120,17 @@ def build_document(args):
         layers["imports"] = PA.measure_imports(repo_root, inventory, cfg)
         js = EX.run_madge(repo_root, list(inventory.source), tools["madge"])
         _merge_js_imports(layers["imports"], js)
+        if scan:
+            MOB.merge_into_imports(layers["imports"], MOB.measure_graph(scan))
         all_findings.extend(F.cycle_findings(layers["imports"]))
-        _note_uncovered(layers["imports"], inventory, "no import graph")
+        _note_uncovered(layers["imports"], inventory, "no import graph", scan_reason)
     if "dead" in wanted:
         layers["dead"] = EX.run_dead(repo_root, inventory,
                                      {"vulture": tools["vulture"]})
-        _note_uncovered(layers["dead"], inventory, "no dead-code tool")
+        if scan:
+            symbols, languages, skipped = MOB.dead_symbols(scan, repo_root, inventory.source)
+            MOB.merge_into_dead(layers["dead"], symbols, languages, skipped)
+        _note_uncovered(layers["dead"], inventory, "no dead-code tool", scan_reason)
         all_findings.extend(F.dead_findings(layers["dead"]))
     if "derived" in wanted:
         layers["derived"] = DV.measure_derived(
@@ -128,7 +142,7 @@ def build_document(args):
     if "lint" in wanted:
         layers["lint"], lint_tools = LINT.measure_lint(
             repo_root, inventory,
-            install_missing=args.install_missing or args.update_tools)
+            install_missing=args.install_missing or args.update_tools, build=args.build)
         tools.update(lint_tools)
         all_findings.extend(F.lint_findings(layers["lint"]))
 
@@ -246,7 +260,29 @@ def _numeric(value):
 _OWN_REASON = frozenset({"python", "javascript"})
 
 
-def _note_uncovered(layer, inventory, what):
+_SCAN_LAYERS = frozenset({"size", "imports", "dead"})
+
+
+def _scan_mobile(repo_root, inventory, wanted, tools, install_missing):
+    """One tree-sitter pass over the Kotlin and Swift files (source and tests:
+    a test referring to a symbol uses it) for the size, imports and dead
+    layers. `(rows_by_file, None)`, or `(None, reason)` -- then those layers
+    keep lizard's rows and name Kotlin and Swift as not measured."""
+    files = [p for p in list(inventory.source) + list(inventory.tests)
+             if p.endswith(TS.SCAN_EXTENSIONS)]
+    if not files or not (_SCAN_LAYERS & set(wanted)):
+        return None, None
+    state = TS.resolve(install_missing)
+    for key, default in EX._VERSION_KEYS.items():
+        state.setdefault(key, default)
+    tools["tree-sitter"] = state
+    rows, reason = TS.scan(repo_root, files, state)
+    if rows is None:
+        return None, "tree-sitter: %s" % reason
+    return rows, None
+
+
+def _note_uncovered(layer, inventory, what, scan_reason=None):
     """Name the code languages a layer cannot read, and stop it claiming
     `measured` for the repository.
 
@@ -263,6 +299,8 @@ def _note_uncovered(layer, inventory, what):
     layer["languages_not_measured"] = missing
     note = "%s for %s" % (what, ", ".join(
         "%s (%d file%s)" % (lang, n, "" if n == 1 else "s") for lang, n in missing.items()))
+    if scan_reason and set(missing) & {"kotlin", "swift"}:
+        note += " (%s)" % scan_reason
     layer["reason"] = "; ".join(x for x in (layer.get("reason"), note) if x)
     if layer.get("status") == "measured":
         layer["status"] = "partial"
