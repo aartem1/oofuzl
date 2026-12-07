@@ -462,7 +462,7 @@ configure.
   repository pins tuist 4.49.1 in `.tuist-version`. The plugin reports this as the reason, with the
   installed and the pinned tuist version, and does not download tuist.
 
-**SwiftLint analyzer** rules are not run: they need a full `xcodebuild` compile log.
+**SwiftLint analyzer** rules are not run: they need a full `xcodebuild` compile log. When `.swiftlint.yml` lists `analyzer_rules`, the layer names them in `not_run`.
 
 Every outcome is a result or a reason. No tool, no SDK, a failed build, a timeout (3 hours per
 Gradle or Xcode step) is `ran: false` with the reason on that linter's entry. The `lint` layer is

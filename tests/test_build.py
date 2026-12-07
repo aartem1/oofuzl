@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import sys
 import time
 import types
 import unittest
@@ -278,6 +279,24 @@ class ProcessGroupTests(unittest.TestCase):
         self.assertIsNone(code)
         self.assert_grandchild_dead()
 
+    def test_sigterm_to_measure_kills_the_group_too(self):
+        # The build runs in a session of its own, so a caller that stops
+        # measure.py with SIGTERM no longer reaches Gradle by process group.
+        script = self.tmp / "run.py"
+        script.write_text(
+            "import os, sys\nsys.path.insert(0, %r)\nfrom code_health import build as B\n"
+            "B._run_logged(%r, %r, dict(os.environ), 60, %r)\n"
+            % (str(Path(B.__file__).parents[1]), self.argv(), str(self.tmp),
+               str(self.tmp / "log")))
+        proc = subprocess.Popen([sys.executable, str(script)])
+        for _ in range(100):
+            if (self.tmp / "pid").is_file() and (self.tmp / "pid").read_text().strip():
+                break
+            time.sleep(0.05)
+        proc.terminate()
+        proc.wait(timeout=10)
+        self.assert_grandchild_dead()
+
 
 class MeasureLintBuildTests(unittest.TestCase):
     def setUp(self):
@@ -326,15 +345,16 @@ class MeasureLintBuildTests(unittest.TestCase):
                        install_missing=True, builder=builder)
         self.assertEqual(seen, {"install_missing": True})
 
-    def test_with_build_periphery_names_the_swiftlint_analyzer_not_run(self):
+    def test_with_build_periphery_alone_names_nothing_not_run(self):
         (self.repo / ".periphery.yml").write_text("x\n")
         doc = {"ran": True, "version": "3.2.0", "reason": None}
         layer, _ = L.measure_lint(
             self.repo, self.inventory, tracked=self.tracked + [".periphery.yml"], build=True,
             builder=lambda *a, **kw: {"periphery": (doc, [])})
-        self.assertEqual(layer["not_run"], [L.SWIFTLINT_ANALYZER_REASON])
+        self.assertEqual(layer["not_run"], [])
+        self.assertEqual(layer["status"], "measured")
         self.assertIn("xcodebuild", L.SWIFTLINT_ANALYZER_REASON)
-        self.assertIn(L.SWIFTLINT_ANALYZER_REASON, layer["reason"])
+        self.assertIn("xcodebuild", L.SWIFTLINT_ANALYZER_REASON)
 
 
 class PeripheryTests(unittest.TestCase):

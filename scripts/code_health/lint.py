@@ -815,6 +815,20 @@ def measure_suppressions(repo_root, inventory, tracked):
 
 # ------------------------------------------------------------------------- layer
 
+_ANALYZER_RULES = re.compile(r"^analyzer_rules\s*:", re.MULTILINE)
+
+
+def _has_analyzer_rules(repo_root, config):
+    """True when the SwiftLint config lists analyzer rules -- the ones this
+    plugin cannot run (they need an xcodebuild log)."""
+    try:
+        with open(os.path.join(str(repo_root), config), encoding="utf-8",
+                  errors="replace") as fh:
+            return bool(_ANALYZER_RULES.search(fh.read()))
+    except OSError:
+        return False
+
+
 def measure_lint(repo_root, inventory, install_missing=False, tracked=None, build=False,
                  builder=None):
     """`(layer, tools)`: the `lint` layer document and the tool states of the
@@ -829,7 +843,7 @@ def measure_lint(repo_root, inventory, install_missing=False, tracked=None, buil
             not_run.append(ANDROID_LINT_REASON)
         if found["periphery"]:
             not_run.append(PERIPHERY_REASON)
-    if found["periphery"]:
+    if found["swiftlint"] and _has_analyzer_rules(repo_root, found["swiftlint"]["config"]):
         not_run.append(SWIFTLINT_ANALYZER_REASON)
     built = {}
     if build and (found["android_lint"] or found["periphery"]):

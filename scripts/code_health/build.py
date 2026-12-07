@@ -25,6 +25,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -122,6 +123,11 @@ def _run_group(argv, cwd, env, timeout, stdout, stderr):
                                 start_new_session=True)
     except (OSError, subprocess.SubprocessError):
         return None
+    # A SIGTERM to measure.py would otherwise end Python without the kill
+    # below: in its own session the build no longer shares our group.
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, _terminate_as_interrupt)
     try:
         return proc.wait(timeout=timeout)
     except BaseException as exc:
@@ -133,6 +139,18 @@ def _run_group(argv, cwd, env, timeout, stdout, stderr):
         if isinstance(exc, subprocess.TimeoutExpired):
             return None
         raise
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+class _Terminated(KeyboardInterrupt):
+    """SIGTERM while a build runs: unwinds like Ctrl-C, so the group is
+    killed and the temp clone removed."""
+
+
+def _terminate_as_interrupt(signum, frame):
+    raise _Terminated()
 
 
 def _run_logged(argv, cwd, env, timeout, log_path):

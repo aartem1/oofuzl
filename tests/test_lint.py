@@ -1147,8 +1147,16 @@ class LayerTests(PatchCase):
         self.assertIn("Periphery (Swift dead code) needs an Xcode build and was not run",
                       layer["reason"])
         self.assertEqual(layer["not_run"],
-                         ["Periphery (Swift dead code) needs an Xcode build and was not run",
-                          L.SWIFTLINT_ANALYZER_REASON])
+                         ["Periphery (Swift dead code) needs an Xcode build and was not run"])
+
+    def test_swiftlint_analyzer_rules_are_named_not_run_only_when_configured(self):
+        # ios-apps' .swiftlint.yml has `analyzer_rules:`; a repository without
+        # them must not read "analyzer rules were not run".
+        layer, _ = self.layer()
+        self.assertNotIn(L.SWIFTLINT_ANALYZER_REASON, layer["not_run"])
+        self.write(".swiftlint.yml", "analyzer_rules:\n  - unused_import\n")
+        layer, _ = L.measure_lint(self.root, self.inventory())
+        self.assertIn(L.SWIFTLINT_ANALYZER_REASON, layer["not_run"])
 
     def test_android_lint_is_named_with_the_command(self):
         layer, _ = self.layer(".swiftlint.yml", "app/src/main/AndroidManifest.xml")
