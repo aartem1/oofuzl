@@ -116,6 +116,15 @@ class DerivedTests(unittest.TestCase):
         # edit_fanout depends only on churn, which IS measured -- it stays.
         self.assertIsNotNone(out["edit_fanout"])
 
+    def test_collisions_name_kotlin_even_when_its_import_graph_is_measured(self):
+        """tree-sitter puts Kotlin and Swift into the import graph, but the
+        symbol table behind collisions is still Python's alone."""
+        layer = dict(self.imports(), languages_measured=["kotlin", "python"],
+                     languages_not_measured={"java": 1})
+        out = DV.measure_derived(self.size(), self.churn(), layer, self.cfg)
+        self.assertEqual(out["status"], "partial")
+        self.assertIn("not java, kotlin", out["reason"])
+
     def test_an_unmeasured_imports_layer_never_reports_zero_collisions(self):
         out = DV.measure_derived(
             self.size(), self.churn(),

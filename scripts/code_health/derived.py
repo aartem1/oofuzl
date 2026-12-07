@@ -153,10 +153,13 @@ def measure_derived(size_layer, churn_layer, imports_layer, cfg):
         dep_available="python" in (imports_layer.get("languages_measured") or []))
     fanout, basis = _edit_fanout(churn_layer)
 
-    uncovered = imports_layer.get("languages_not_measured")
+    # Collected from the Python symbol table: a Kotlin repository with a few
+    # Python scripts otherwise reads as "no collisions anywhere". Languages
+    # whose import graph is measured (Kotlin and Swift via tree-sitter,
+    # JavaScript via madge) still have no symbol table.
+    uncovered = (set(imports_layer.get("languages_not_measured") or ())
+                 | set(imports_layer.get("languages_measured") or ())) - {"python"}
     if collisions is not None and uncovered:
-        # Collected from the Python symbol table: a Kotlin repository with a
-        # few Python scripts otherwise reads as "no collisions anywhere".
         sym_reason = "symbol collisions cover Python only, not %s" % ", ".join(sorted(uncovered))
     reasons = [r for r in (hot_reason, sym_reason) if r]
     return {"status": "partial" if reasons else "measured",

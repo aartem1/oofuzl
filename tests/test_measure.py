@@ -29,6 +29,7 @@ from helpers import PLUGIN_ROOT, load_package
 load_package()
 from code_health import dup as DUP        # noqa: E402
 from code_health import findings as F     # noqa: E402
+from code_health import treesitter as TS  # noqa: E402
 
 MEASURE = PLUGIN_ROOT / "scripts" / "measure.py"
 
@@ -92,9 +93,12 @@ def make_js_repo():
     return root
 
 
-def run_measure(root, *extra):
+def run_measure(root, *extra, tree_sitter=None):
+    """Lizard is always absent. tree-sitter is absent unless `tree_sitter`
+    names its python: the plugin's own venv must not decide what a test sees."""
     env = dict(os.environ)
     env["CODE_HEALTH_LIZARD"] = "/nonexistent/lizard"
+    env[TS.PYTHON_ENV_OVERRIDE] = tree_sitter or "/nonexistent/python"
     proc = subprocess.run(
         [sys.executable, str(MEASURE), "--repo", str(root)] + list(extra),
         capture_output=True, text=True, env=env)
@@ -291,6 +295,45 @@ class UncoveredLanguageTests(unittest.TestCase):
         for name in ("imports", "dead"):
             self.assertEqual(doc["layers"][name]["status"], "not_measured")
             self.assertIn("kotlin (2 files)", doc["layers"][name]["reason"])
+
+
+def _tree_sitter_python():
+    override = os.environ.get(TS.PYTHON_ENV_OVERRIDE)
+    if override:
+        return override
+    candidate = TS.venv_python()
+    return str(candidate) if candidate.is_file() else None
+
+
+@unittest.skipUnless(_tree_sitter_python(), "no tree-sitter python (set %s)"
+                     % TS.PYTHON_ENV_OVERRIDE)
+class KotlinScanTests(unittest.TestCase):
+    """The same miniature with tree-sitter: Kotlin leaves the "not measured"
+    list of imports and dead, and `util`, called by nobody, is a candidate."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = run_measure(make_kotlin_repo_with_scripts(),
+                              "--layers", "imports,dead,derived",
+                              tree_sitter=_tree_sitter_python())
+
+    def test_kotlin_is_measured_and_java_still_is_not(self):
+        for name in ("imports", "dead"):
+            layer = self.doc["layers"][name]
+            self.assertIn("kotlin", layer["languages_measured"], name)
+            self.assertEqual(layer["languages_not_measured"], {"java": 1}, name)
+
+    def test_an_uncalled_kotlin_function_is_a_dead_code_candidate(self):
+        names = [(s["file"], s["name"]) for s in self.doc["layers"]["dead"]["symbols"]
+                 if s["file"].endswith(".kt")]
+        self.assertEqual(names, [("app/src/main/java/ru/hh/Util.kt", "util")])
+
+    def test_symbol_collisions_still_name_kotlin(self):
+        self.assertIn("kotlin", self.doc["layers"]["derived"]["reason"])
+
+    def test_a_broken_tree_sitter_names_itself_in_the_reason(self):
+        doc = run_measure(make_kotlin_repo_with_scripts(), "--layers", "imports")
+        self.assertIn("tree-sitter", doc["layers"]["imports"]["reason"])
 
 
 class LanguageBreakdownTests(unittest.TestCase):
