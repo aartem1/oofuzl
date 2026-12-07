@@ -27,7 +27,8 @@ Use the repository/path supplied by the user. Otherwise use the current Git repo
   `SONAR_TOKEN` or a local credential store.
 - Preserve any pre-existing working-tree changes. Record `git status` before analysis and verify
   tracked/staged state is unchanged afterward. Never reset or stash user work automatically.
-- Local measurement-tool provisioning (`lizard`, `jscpd`, `madge`, `vulture`) is **automatic**, via
+- Local measurement-tool provisioning (`lizard`, `jscpd`, `madge`, `vulture`, and `tree-sitter` for
+  Kotlin and Swift) is **automatic**, via
   `measure.py --update-tools`, which also brings each one to its latest stable release — no
   per-tool prompt. Report what it installed or upgraded; see step 3.
   `measure.py` probes only the tools the requested layers can actually use, so the `tools` block
@@ -122,6 +123,12 @@ nothing; this run's line is appended in step 9, once the Sonar analysis succeede
 stopped never becomes the next one's baseline. `--tool` passes the SonarQube server and scanner
 versions from step 2, so a server upgrade is named next to the local tools. When the file already
 has earlier lines, say in one sentence how the counts moved since the previous audit.
+
+`--build` is opt-in and not in the command above. It builds the project in a temporary clone of the
+committed `HEAD` and runs the linters that need a build: Android Lint (Gradle) and Periphery
+(Xcode). It takes minutes to an hour, never builds in or touches the checkout, and does not see
+uncommitted changes. Add it only when the user asks for build-level lint; without it the `lint`
+layer names both in `not_run`. Details: `<plugin-root>/references/tools.md`, "Build layer".
 
 `--brief 10` prints a short document to stdout: tools, layer statuses, `summary`, `counts` (findings
 per kind and level) and the ten worst findings of each kind (`hard` first, then the largest value).
@@ -397,7 +404,9 @@ back to the old budget, that just drops one of those silently.
 
    **The Platform linters row** reads `layers.lint`: per linter in `linters` — version, `ran`,
    `violations` and the top rules of `by_rule`, or its `reason` when it did not run; `not_run`
-   (Android Lint, Periphery need a build) verbatim; and `suppressions` next to the violations, because
+   verbatim (without `--build`: Android Lint and Periphery need a build; with it, a failed build is
+   the linter's own `reason`); for Android Lint also `baseline_filtered` and `unknown_issue_ids`,
+   which are Lint's notes about its run, not issues; and `suppressions` next to the violations, because
    "0 violations" beside 165 `function_body_length` disables describes the disables, not the code:
    `files_with_inline`, the top rules of `inline`, and each baseline's `entries`. detekt is always
    `partial` (no type resolution, plugin rule sets not run) — say which rule sets were skipped.
@@ -416,7 +425,10 @@ back to the old budget, that just drops one of those silently.
    is model-context cost, not code quality — keep it separate from the Scorecard and from Fix
    first, per `references/quality-policy.md`'s "Agent-ergonomics metrics".
 8. **Worth noting** — meaningful lower-priority patterns, false-positive candidates, or missing
-   signals (e.g. no runnable coverage command).
+   signals (e.g. no runnable coverage command). When `layers.imports.cycles` holds Kotlin or Swift
+   cycles below 10 files, say in one line that they are kept in the data and not reported as
+   findings, because a Gradle or Swift module compiles as a whole and such a cycle costs nothing to
+   build.
 9. **Agent review** — optional, at most three observations (step 8).
 
 Include the local Sonar dashboard URL when useful for drilling into details, and announce any

@@ -1,6 +1,6 @@
 {
   "name": "code-health",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Measure, fix, and ratchet repository code health for AI-agent work: local metrics, required SonarQube with explained ratings, a debt ledger, and a pre-commit guard",
   "author": {
     "name": "Artem"

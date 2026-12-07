@@ -65,7 +65,9 @@ kotlin  `when` with 3 branches, depth 1        -> nesting=5   (wrong even alone)
 
 Kotlin and Swift were on the "correct" line until the mobile probe (lizard 1.26.1, December 2026):
 each `case` and each `when` branch counts as one more level, in a file measured alone and in a batch
-alike (556 Kotlin and 1094 Swift functions agreed between the two runs). Their nesting stays `None`.
+alike (556 Kotlin and 1094 Swift functions agreed between the two runs). So lizard's nesting is not
+used for them either. With tree-sitter available their nesting comes from the own pass described in
+"tree-sitter — Kotlin and Swift nesting, import graph, dead code" below.
 
 "Measured alone" is the catch. Brace readers reset on `}`, but the counter is still carried from one
 file to the next, and after a file the reader gets wrong it starts too high. An ordinary typed React
@@ -96,10 +98,12 @@ reliably agree between the two (lizard qualifies it, e.g. `outer.inner`; `ast` r
 decorators included. `scripts/guard.py` carries an independent copy of the same AST pass, for the
 same reason it already carries its own CSV parser: it cannot import `code_health`.
 
-For every language other than Python nesting is reported as `None` — "not measured" — rather than
-lizard's number, which depends on the files measured before it. Running lizard once per file would
-make the brace languages correct again, at a large cost in time on a big repository. `None` never reaches the `>=` threshold
-comparison and never produces a `too_deep_nesting` finding; it is not silently treated as zero.
+For every language other than Python, Kotlin and Swift nesting is reported as `None` — "not
+measured" — rather than lizard's number, which depends on the files measured before it. Running
+lizard once per file would make the brace languages correct again, at a large cost in time on a big
+repository. Kotlin and Swift are `None` as well when tree-sitter is not available. `None` never
+reaches the `>=` threshold comparison and never produces a `too_deep_nesting` finding; it is not
+silently treated as zero.
 
 ## `git log --numstat` — churn
 
@@ -283,7 +287,8 @@ What the run cannot see is said in the layer, never folded into a zero:
   SwiftLint exits 0 and lints with its defaults (`Falling back to default configuration` on
   stderr); that result is not the repository's, so it is not reported. A violation count that
   disagrees with the `Done linting!` summary, or 0 linted files, is not a clean result either.
-- **Android Lint and Periphery need a Gradle or Xcode build** and are named in `not_run`.
+- **Android Lint and Periphery need a Gradle or Xcode build.** Without `--build` they are named in
+  `not_run`. With `--build` they run in a temporary clone; see "Build layer (`--build`)" below.
 - **Suppressions are counted next to the violations**: inline `swiftlint:disable…` and Kotlin
   `@Suppress`/`@file:Suppress` per rule, and the entries of `detekt-baseline.xml` and
   `lint-baseline.xml`. On ios-apps 0 violations sit next to 608 inline disables in 473 files,
@@ -293,6 +298,170 @@ Each issue in source code becomes a `lint_issue` finding (one per tool, rule and
 the linter called any of them an error). `violations` and `by_rule` count source issues only;
 issues in tests, generated and excluded files are `outside_source` and `outside_source_by_rule`
 and are not findings.
+
+## tree-sitter — Kotlin and Swift nesting, import graph, dead code
+
+One tree-sitter pass over every `.kt`, `.kts` and `.swift` file (source and tests) feeds three
+layers: nesting and Kotlin function rows in `size`, the file graph in `imports`, name-based
+candidates in `dead`. It needs no build. The pass runs when one of those layers is requested and the
+repository has such files. Without it the layers behave as in 0.8.0: lizard rows, `nesting: None`,
+and Kotlin and Swift named in `languages_not_measured` with the tree-sitter reason.
+
+**Install.** tree-sitter 0.25.2, tree-sitter-kotlin 1.1.0, tree-sitter-swift 0.7.4. They are compiled
+wheels, so `--install-missing` builds a venv of its own, never the interpreter that runs
+`measure.py`: `~/.local/share/code-health/tools/tree-sitter-0.25.2-kt1.1.0-sw0.7.4/`. The install is
+`pip install --require-hashes --only-binary :all:` against `scripts/code_health/ts_requirements.txt`,
+which pins the sha256 of every wheel PyPI publishes for those versions. A platform without a wheel
+is a reason in the tool state, not a compiler run; the same for a Python older than 3.10. The venv
+is built in a temp folder next to the target and moved into place after an import check, so a
+half-finished install is never taken for the tool. `CODE_HEALTH_TREESITTER_PYTHON` points at an
+interpreter that already imports the three packages and replaces the venv. Without
+`--install-missing` a missing venv is reported as `not installed; --install-missing installs it`.
+
+`ts_scan.py` runs as one separate process (`python -I ts_scan.py <repo>`, paths on stdin, one JSON
+row per file) under that interpreter. Measured December 2026 on macOS arm64: hh-android 22,433 `.kt`
+files in 4.3 s with parse errors in 124 of them; ios-apps 15,693 `.swift` files in 2.6 s with errors
+in 121.
+
+**Nesting rules** (`ts_scan.nesting`, the same shape as the Python rule in `pyast.py`):
+
+| Language | Each of these adds one level |
+|---|---|
+| Kotlin | `if`, `when`, `for`, `while`, `do`-`while`, `try` (`catch` and `finally` are the same level) |
+| Swift | `if` (including `if let`), `guard`, `switch`, `for`, `while`, `repeat`-`while`, `do` (`catch` is the same level) |
+
+- An `else if` continues the chain of its `if`: one level, not one per link.
+- The branches of a `when` or `switch` are not levels; the statement itself is one. lizard counts
+  every branch, which is why its number is wrong for these languages even in a file alone.
+- Lambdas and closures are transparent. `items.forEach { if (it) ... }` is one `if` deep, and a
+  Compose `Column { Row { ... } }` is layout, not control flow.
+- Nested functions, anonymous functions, accessors, classes and objects are measured on their own,
+  from 0, and do not count in the function around them.
+- A function whose own subtree has a parse error gets `nesting: None`, never a number read from a
+  tree the grammar could not parse.
+
+**How the rows join lizard's.**
+
+- **Kotlin rows are rebuilt from tree-sitter** for every file the scan holds. lizard's Kotlin rows
+  were wrong in two ways (1500 files of each repository compared): 636 of 2925 rows were
+  "(anonymous)", lambdas reported as functions, and for 737 of 2289 matched rows the end line was
+  shifted, because an expression-bodied function swallowed the class's closing brace. The rebuilt
+  row takes length, nloc, CCN (lizard's decision points: `if`, `for`, `while`, `catch`, `&&`, `||`,
+  `?:`, one per `when` branch, lambdas of the function included), token count, parameters and
+  nesting from the tree. A Kotlin file the scan does not hold keeps lizard's rows with
+  `nesting: None`.
+- **Swift rows stay lizard's** (5,882 of 5,897 matched tree-sitter on start and end; the 15 without
+  a pair were `lazy var x = { }()`). `nesting` is taken from the tree-sitter function that starts on
+  the same line, joined by file + start line like Python's; no pair means `None`.
+- `layers.size.nesting_source` records `kotlin_rows`, `swift_matched`, `swift_unmatched`,
+  `parse_error_functions` and `not_measured`.
+
+**Import graph** (`mobile.measure_graph`, layer `imports`). File to file, by names, not by
+resolved types.
+
+- *Kotlin:* an explicit `import a.b.C.Inner` resolves to the file with the top-level declaration
+  `C` in the longest matching package prefix. `import a.b.*` and the file's own package add an edge
+  for each name the file mentions that a file of that package declares at top level.
+- *Swift:* files do not import files, so an edge is a mentioned top-level type or typealias name.
+  A name declared in several files is taken from the mentioning file's own module (the path up to
+  the last `Sources` or `src` folder, else its folder); if that still does not name one file the
+  name is skipped. `imports.graph_stats.swift_ambiguous_names_skipped` counts the skips.
+- Cycles are strongly connected components (Tarjan, no recursion). All of them go into
+  `imports.cycles`. A finding needs 10 or more files (`mobile.CYCLE_MIN_FILES`, recorded as
+  `imports.cycle_min_files`): a Gradle module or a Swift module compiles as a whole, so cycles
+  between a few files of one module are normal. hh-android: 470 cycles, 39 of 10+ files; ios-apps:
+  337 and 61. `degree` (fan-in, fan-out) is given for every Kotlin and Swift file.
+- Symbol collisions in `derived` stay Python-only; the `derived` reason says so when a Kotlin or
+  Swift graph was measured.
+
+**Dead-code candidates** (`mobile.dead_symbols`, layer `dead`, `tool: tree-sitter`). A candidate is
+a top-level or type-member declaration in a source file (not a test, not generated code) whose name
+appears nowhere else: not in any scanned file, tests included, and not in a resource file. Resource
+files are read as plain words: Kotlin `.java .xml .pro .kts .gradle .txt`; Swift `.storyboard .xib
+.plist .m .h .mm .strings .yml .yaml .json .stencil`. The folders `.git`, `build`, `.gradle`,
+`DerivedData`, `Carthage` and `Pods` are skipped.
+
+- Confidence 100: nothing else names the declaration. Confidence 60: the declaration is a member of
+  a type that inherits a name not declared in the repository, so it may implement an external
+  protocol or interface.
+- Never a candidate: local declarations, extensions, members with `override`, `operator` or
+  `dynamic`, entry-point annotations (Kotlin `Provides`, `Binds`, `Inject`, `Test`, `Subscribe`,
+  `Keep`, `SerializedName`, `BindingAdapter` and others; Swift `objc`, `IBAction`, `IBOutlet`,
+  `main`, `Test` and others; any annotation with `Preview` in its name), `main`, Swift names the
+  system calls (`body`, `previews`, `makeUIView`, `hash`, `encode`, `description` and others), Swift
+  stored properties, Kotlin properties with an annotation, types conforming to `PreviewProvider`,
+  names in backticks. The count per rule is `dead.skipped_by_rule`.
+- A Kotlin short template `"$NAME"` is one string leaf in the grammar, so the names in it are read
+  from the literal's text; `"${NAME}"` is parsed as code.
+- A file with a parse error loses subtrees into error nodes, so every word of its text counts as a
+  use. A missed reference would turn a used symbol into dead code; the cost is a missed candidate.
+- Name-based means a call through an interface, an overload or a same-named symbol elsewhere counts
+  as a use. The result is a list to inspect, which is why `dead_symbol` stays capped at `P2`.
+  Periphery under `--build` is the type-aware check for Swift; Kotlin has none without a build.
+
+## Build layer (`--build`) — Android Lint, Periphery
+
+`measure.py --build` runs the linters that need the project built. It is off by default: a build
+takes minutes to an hour. Without the flag the `lint` layer names them in `not_run`. Code:
+`scripts/code_health/build.py`, called from `lint.measure_lint`.
+
+**Clone.** The build runs in a temporary `git clone --no-hardlinks` of the committed `HEAD`, never
+in the user's checkout, and the clone is removed afterwards. Uncommitted changes are not built.
+A checkout without a commit gives `build not run: ...`.
+
+**What is copied from the checkout.** A fresh clone lacks what a developer's bootstrap made and git
+ignores. Every ignored directory is copied into the clone (read only; APFS clones through `cp -c`
+where possible) except `*.xcodeproj/`, `*.xcworkspace/`, `Derived/`, `DerivedData/`, `build/`,
+`.gradle/`, `.kotlin/`, `.idea/` and `node_modules/` (`build._NOT_COPIED`), which the build
+regenerates, and except a folder that is ignored only because everything inside it is. On ios-apps
+this is `Carthage/`, `Tuist/.build` and the Tuist helper plugins: Carthage built with the installed
+Xcode fails on OKSDK's deployment target, and fetching the SPM packages hung for 15 minutes. A
+checkout that was never bootstrapped gives an honest "not run" with the reason from the failed step.
+Credentials are neither printed nor copied; the build reads what the repository and the machine
+configure.
+
+**Android Lint** (an `AndroidManifest.xml` is tracked and `./gradlew` exists):
+
+- Runs `./gradlew --no-daemon --no-scan --continue --console=plain lint` with the Gradle version
+  of the repository's own wrapper. `--no-scan` because hh-android publishes a build scan to
+  gradle.com for every local build; `--continue` so one module Lint cannot analyse does not hide the
+  reports of the others.
+- JDK 17 when installed (`CODE_HEALTH_JAVA_HOME` overrides; on macOS `java_home -v 17`), else
+  `JAVA_HOME`. SDK: `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `sdk.dir` in `local.properties`, then
+  `~/Library/Android/sdk` and the usual Homebrew and Linux places; none found is a reason.
+- Heap: `-Xmx` is RAM / 3 in GB, capped at 16 GB (floor 4), and replaces the repository's
+  `org.gradle.jvmargs`. The repository's own 10 GB heap ran out of memory in one module on hh-android.
+- Every module's `build/reports/lint-results-*.xml` is read. The repository's Lint config and
+  baseline apply, since Lint reads them itself. Lint's notes about its own run are not issues: the
+  baseline's "N filtered out" count goes to `baseline_filtered` and every `UnknownIssueId` to
+  `unknown_issue_ids`, both on the linter's entry `lint.linters.android_lint`. Duplicate issues
+  across reports are merged. Gradle tasks that failed are named in the reason and the layer is
+  `partial`; the modules of a failed task are not in the result.
+- Verified December 2026, hh-android, Android Lint 8.10.1: 511 module reports, about 14 minutes on a
+  warm Gradle cache, 23 issues after the baseline. The baseline filtered 397; the Lint config holds
+  919 unknown issue ids.
+
+**Periphery** (`.periphery.yml` exists):
+
+- The version comes from `Mintfile` (`peripheryapp/periphery@X`) and runs as `mint run`. Without
+  `mint`, a `periphery` on PATH is used only when its version equals the pin; any other case is a
+  reason.
+- A Tuist project (`Tuist.swift`, `Workspace.swift`, `Project.swift` or `Tuist/Config.swift` tracked)
+  first runs `tuist install` and `tuist generate --no-open` in the clone. No `tuist` on PATH is a
+  reason. The plugin never downloads tuist.
+- The scan is `periphery scan --format json --quiet -- -destination generic/platform=iOS Simulator`.
+  The repository's `build_arguments` name a simulator model and OS the machine may not have; the
+  generic destination builds the same code. The result becomes `lint` issues with `tool: periphery`.
+- Verified on ios-apps: Periphery 3.2.0 fails to read a project generated by tuist 4.212 (`Cannot
+  initialize PBXProductType from invalid String value com.apple.product-type.tool.host-build`). The
+  repository pins tuist 4.49.1 in `.tuist-version`. The plugin reports this as the reason, with the
+  installed and the pinned tuist version, and does not download tuist.
+
+**SwiftLint analyzer** rules are not run: they need a full `xcodebuild` compile log.
+
+Every outcome is a result or a reason. No tool, no SDK, a failed build, a timeout (3 hours per
+Gradle or Xcode step) is `ran: false` with the reason on that linter's entry. The `lint` layer is
+`partial`, or `not_measured` when no linter ran.
 
 ## `madge --circular`
 

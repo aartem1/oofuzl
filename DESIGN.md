@@ -50,8 +50,9 @@ Four things Sonar cannot do at any setting, and which this plugin therefore owns
 | Layer | Tools | Produces | Consumers |
 |---|---|---|---|
 | **L1 Sonar** | own quality profile (fork of `Sonar way` + S138/S104/S134/S107) | rules, history, quality gate, cognitive complexity, reliability/security findings, coverage, hotspots | `audit` — **required**: `scripts/sonar_ready.py` brings it up first, any failure stops the audit (0.7.0); `fix` re-checks rating groups |
-| **L2 local** | `lizard`, `jscpd`, `madge`, `vulture`, plain `git`, own Python `ast` pass, own near-duplicate pass, own comment reader (`tokenize`, `ast`, a brace-comment scanner; no external tool), direct file reads | size, token cost, CCN, parameters, nesting, exact clones, near-duplicates, import cycles, dead code, comment noise, churn | all three; **the only layer in `guard`** — a pre-commit hook must be fast |
+| **L2 local** | `lizard`, `jscpd`, `madge`, `vulture`, `tree-sitter` (Kotlin and Swift, 0.9.0), plain `git`, own Python `ast` pass, own near-duplicate pass, own comment reader (`tokenize`, `ast`, a brace-comment scanner; no external tool), direct file reads | size, token cost, CCN, parameters, nesting, exact clones, near-duplicates, import cycles, dead code, comment noise, churn | all three; **the only layer in `guard`** — a pre-commit hook must be fast |
 | **L2 platform linters** (0.8.0) | SwiftLint, detekt-cli — the versions and configs the repository pins | the repository's own linter issues after its baseline, inline suppressions, baseline sizes | `audit` only — they take minutes, not a pre-commit budget |
+| **L2 build linters** (0.9.0, `--build`) | Android Lint (Gradle), Periphery (Xcode, via `mint`) — run in a temporary clone of `HEAD`, never in the user's checkout | the repository's own Android Lint issues after its baseline, Periphery's unused declarations | `audit` with `--build` only — minutes to an hour; without the flag they are named in `not_run` |
 | **L3 derived** | own code over L2 | churn × complexity hotspots, symbol-name collisions, edit fan-out | `audit` |
 
 Every layer is always present in the output with an explicit
@@ -102,7 +103,7 @@ the only place the off-by-one is handled.
 | cyclomatic complexity | `function_ccn` | 15 | 25 | n/a for Python — `S1541` exists for JS/Java only | L2 lizard |
 | cognitive complexity | `function_cognitive` | 15 | 25 | 15 (S3776, already active) | L1 Sonar only |
 | parameters | `parameters` | 5 | 8 | 13 (S107) | L2 lizard |
-| nesting depth | `nesting` | 3 | 4 | 4 (S134) | L2 lizard `-ENS` for a verified-correct language; own `ast` pass for Python; `None` otherwise (§5, `references/tools.md`) |
+| nesting depth | `nesting` | 3 | 4 | 4 (S134) | L2 lizard `-ENS` for a verified-correct language; own `ast` pass for Python; own tree-sitter pass for Kotlin and Swift (0.9.0); `None` otherwise (§5, `references/tools.md`) |
 
 Overridden per repository in `.code-health/config.json`.
 
@@ -146,7 +147,7 @@ belongs to the `audit` skill, not to the measurer.
 | `size` | file enumeration | `file_too_long`, `file_too_expensive`, `function_too_long`, `function_too_complex`, `too_many_params`, `too_deep_nesting` |
 | `dup` | `size` | `exact_clone`, `near_duplicate` |
 | `imports` | file enumeration | `import_cycle` |
-| `dead` | file enumeration | `dead_symbol` (Python only; see "L2 — dead code") |
+| `dead` | file enumeration | `dead_symbol` (Python, Kotlin, Swift; see "L2 — dead code") |
 | `churn` | git history | — (feeds `derived`) |
 | `derived` | `size` + `churn` + `imports` | `symbol_collision`; `hotspots` and `edit_fanout` are values in `layers.derived`, not findings |
 | `comments` | file enumeration | `comment_noise` (see "L2 — comments") |
@@ -324,12 +325,20 @@ lizard's Python column with an exact value from `pyast.measure_nesting` (the sam
 already parses for the import graph), joined to lizard's row by `(file, start_line)` rather than
 function name — a nested or method function's *name* does not reliably agree between the two readers
 (lizard qualifies it, e.g. `outer.inner`; `ast` reports the bare `inner`), while `start_line` was
-verified to agree in every case tested, including through decorators. Every language not verified
-correct this way (Ruby and Lua included — both confirmed broken by the same probe) reports
-`nesting: None`, never lizard's unverified number; `findings.py` and `guard.py` both treat `None` as
-"not measured", never as zero, and never compare it against a threshold. `guard.py` carries its own
-copy of the same `ast` pass, for the same reason it already carries its own CSV parser. Full
-reproduction: `references/tools.md`.
+verified to agree in every case tested, including through decorators. Kotlin and Swift are counted
+wrong by lizard even in a file alone (every `when` branch and `case` is a level), and since 0.9.0
+they get their own tree-sitter pass (`ts_scan.py`, one separate process under a venv of its own; see
+"L2 — tree-sitter" below): `when`/`switch` is one level, an `else if` chain is one level, lambdas
+and closures are transparent, nested functions are measured on their own. Swift rows stay lizard's
+and take `nesting` from the tree-sitter function that starts on the same line; Kotlin rows are
+rebuilt from tree-sitter, because lizard reports lambdas as functions and often misplaces the end of
+an expression-bodied one. A function with a parse error gets `None`. Every language not verified
+correct this way (Ruby and Lua included — both confirmed broken by the same probe), and Kotlin and
+Swift when tree-sitter is not installed, report `nesting: None`, never lizard's unverified number;
+`findings.py` and `guard.py` both treat `None` as "not measured", never as zero, and never compare
+it against a threshold. `guard.py` carries its own copy of the Python `ast` pass, for the same
+reason it already carries its own CSV parser, and does not use tree-sitter. Full reproduction and
+the rules: `references/tools.md`.
 
 ### L2 — exact clones
 
@@ -406,12 +415,43 @@ source, comments included.
 - **JS/TS**: `npx -y madge@8 --json` for the dependency map, and cycles derived from that map.
   `--circular` replaces the map in the output rather than adding to it, so one invocation cannot
   provide both.
+- **Kotlin and Swift** (0.9.0): file to file, by names, from the tree-sitter scan (`mobile.py`).
+  Kotlin follows the explicit `import` (longest package prefix that has a top-level declaration of
+  the next segment), `import x.*` and the file's own package, the last two through the names the
+  file mentions. Swift has no file imports, so an edge is a mentioned top-level type name; a name
+  declared in several modules is taken from the file's own module (the path up to `Sources` or
+  `src`), else skipped and counted in `graph_stats.swift_ambiguous_names_skipped`. Cycles are
+  strongly connected components, found without recursion.
 - Other languages: not measured, stated as such. A layer that measured Python next to code in
   languages it cannot read is `partial` and lists them in `languages_not_measured` with file
   counts: hh-android's 32 Python scripts made `imports` and `dead` read `measured` over 20267
-  Kotlin files.
+  Kotlin files. That is the defect the Kotlin and Swift graph closes; without tree-sitter the
+  layer is `partial` again, with the tree-sitter reason.
 
 Outputs: `cycles` (each an ordered file list), `degree` (fan-in / fan-out per module).
+
+**Cycle threshold for Kotlin and Swift.** Every cycle stays in `imports.cycles`, but an
+`import_cycle` finding needs 10 or more files (`CYCLE_MIN_FILES`, recorded as
+`imports.cycle_min_files`; Python and JS/TS cycles still count from 2 modules). A Gradle module or a
+Swift module compiles as a whole, so a small cycle between files of one module is normal and costs
+nothing to build; a link of tens of files is what an agent has to read as one piece. hh-android:
+470 cycles, 39 of 10+ files; ios-apps: 337 and 61. The audit report says in one line that smaller
+Kotlin and Swift cycles are kept in the data and not reported. Symbol collisions in `derived` stay
+Python-only, and the `derived` reason says so.
+
+### L2 — tree-sitter (Kotlin and Swift)
+
+`scripts/code_health/ts_scan.py` reads every `.kt`, `.kts` and `.swift` file once and returns its
+functions with nesting depth, declarations, imports and the names it uses. It runs as a separate
+process (`python -I`, paths on stdin, one JSON row per file) under a venv of its own, because the
+grammars are compiled wheels the measurer does not import. The venv is built only with
+`--install-missing`: tree-sitter 0.25.2, tree-sitter-kotlin 1.1.0, tree-sitter-swift 0.7.4,
+`pip install --require-hashes --only-binary :all:` against the sha256 pins in
+`ts_requirements.txt`, under `~/.local/share/code-health/tools/`. `CODE_HEALTH_TREESITTER_PYTHON`
+overrides the interpreter. A missing Python 3.10+, a platform without a wheel and a failed scan are
+each "not measured" with the reason: the three layers then behave as in 0.8.0. The scan feeds `size`
+(nesting, Kotlin rows), `imports` (graph) and `dead` (candidates); rules and numbers are in
+`references/tools.md`, "tree-sitter".
 
 ### L2 — dead code
 
@@ -419,6 +459,20 @@ Outputs: `cycles` (each an ordered file list), `degree` (fan-in / fan-out per mo
 the symbol name, because the tool has known false positives on dynamic dispatch and because a
 `dead_symbol` finding id keyed on the name survives an edit elsewhere in the file. Grouping and
 priority are decided in §8, not here.
+
+**Kotlin and Swift** (0.9.0): candidates by name from the tree-sitter scan (`tool: tree-sitter`). A
+top-level or type-member declaration in a source file is a candidate when its name appears nowhere
+else, in any scanned file (tests count as use) or in a resource file (Kotlin `.java .xml .pro .kts
+.gradle .txt`; Swift `.storyboard .xib .plist .m .h .mm .strings .yml .yaml .json .stencil`).
+Confidence 100: nothing else names it. Confidence 60: a member of a type that inherits a name missing
+from the repository, so it may implement an external protocol or interface. Not candidates: local
+declarations, extensions, `override`/`operator`/`dynamic`, entry-point annotations (DI, `@Test`,
+`@Preview`, `@objc`, `@IBAction` and the like), names the system calls, Swift stored properties,
+annotated Kotlin properties, `PreviewProvider` types, backtick names; the count per rule is
+`dead.skipped_by_rule`. `"$NAME"` templates are read from the string text. A file with a parse
+error counts every word as used. Without a build, tree-sitter sees names, not symbols: a call
+through an interface or an overload counts as a use, so this is a list to inspect. `--build` adds
+Periphery for Swift, which is type-aware; Kotlin has no such tool without a build.
 
 **JS/TS dead code is `not_measured`, and says so.** `npx -y knip@6` was invoked and its stdout was
 never read — `measured` was appended on the return code alone, which is the same defect already
@@ -435,9 +489,31 @@ team's CI: detekt without a classpath runs fewer rules and is always `partial`, 
 other modules are not applied. `violations` counts issues in source only; issues in tests,
 generated and excluded files are `outside_source`. Downloads are checked against the publisher's
 checksum where one exists (Maven `.sha1`, GitHub asset sha256). Android Lint and Periphery need a
-build and are named as not run. Inline suppressions and baseline entries are counted next
+build: without `--build` they are named as not run. Inline suppressions and baseline entries are counted next
 to the violations, because a clean run beside hundreds of disables is a statement about the
 disables. Details and verified runs: `references/tools.md`, "Platform linters".
+
+### L2 — build linters (0.9.0, `--build`)
+
+Android Lint needs Gradle to compile every module and Periphery needs Xcode's index store, so
+`measure.py --build` runs them, and only then: a build takes minutes to an hour. The build runs in a
+temporary `git clone --no-hardlinks` of the committed `HEAD`; the user's checkout is not built in and
+uncommitted changes are not built. The clone is removed afterwards. Ignored directories a developer's
+bootstrap made (`Carthage/`, `Tuist/.build`, ...) are copied from the checkout, read only, except
+output the build regenerates (`build/`, `.gradle/`, generated Xcode projects; `build._NOT_COPIED`).
+
+- **Android Lint** (`AndroidManifest.xml` and `./gradlew` present): the repository's own wrapper,
+  `--no-daemon --no-scan --continue lint`, JDK 17 when installed, SDK from `ANDROID_HOME` and the
+  usual places, heap `RAM / 3` capped at 16 GB. The repository's config and baseline apply. Lint's
+  notes about its own run are counted apart (`baseline_filtered`, `unknown_issue_ids`), not as issues.
+- **Periphery** (`.periphery.yml` present): the version from `Mintfile`, run through `mint run`;
+  `tuist install` and `tuist generate` first for a Tuist project. The plugin never downloads tuist:
+  a project generated by a newer tuist than `.tuist-version` pins can be unreadable for the pinned
+  Periphery, and the reason says so.
+- A failed task, a missing tool or SDK, or a timeout is `ran: false` with the reason, never a zero.
+  SwiftLint's analyzer rules need a full `xcodebuild` log and are not run.
+
+Verified runs and the traps behind each choice: `references/tools.md`, "Build layer".
 
 ### L2 — comments
 
@@ -1174,6 +1250,7 @@ Cursor, and in CI. No Claude Code hooks.
 | `jscpd` | exact/token clones | `npx -y jscpd@5` | `dup.exact` not measured; near-duplicate pass still runs |
 | `madge` | JS/TS import graph | `npx -y madge@8` | JS/TS imports not measured; Python still measured |
 | `vulture` | Python dead code | `uv tool install` → `pipx` → venv | `dead` (Python) not measured |
+| `tree-sitter` + Kotlin and Swift grammars | Kotlin and Swift nesting, Kotlin function rows, import graph, dead-code candidates | own venv under `~/.local/share/code-health/tools/`, `pip install --require-hashes --only-binary :all:` (sha256 pins), only with `--install-missing`; `CODE_HEALTH_TREESITTER_PYTHON` overrides | Kotlin and Swift keep lizard rows with `nesting: None`; `imports` and `dead` name them as not measured |
 | `knip` | JS/TS dead code — **not currently consumed**, its JSON output is not parsed (§5, `references/tools.md`) | `npx -y knip@6` | `dead` (JS/TS) is not measured either way |
 | `pre-commit` | activates the guard hook | `uv tool install` → `pipx` → venv | `guard install` reports and stops before writing anything |
 | `git` | churn | already present | `churn` and every churn-derived L3 metric not measured |

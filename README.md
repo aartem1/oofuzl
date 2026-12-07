@@ -66,8 +66,9 @@ Codex reads the same repository through [`.agents/plugins/marketplace.json`](.ag
 | Layer | Tools | Produces | Used by |
 |---|---|---|---|
 | L1 Sonar | a dedicated quality profile forked from `Sonar way` | reliability, security, coverage, maintainability rating, cognitive complexity | `audit` (required) and `fix` for rating groups |
-| L2 local | `lizard`, `jscpd`, `madge`, `vulture`, `git`, a Python AST pass, `tokenize` and a brace-comment scanner, direct file reads | size, token cost, cyclomatic complexity, parameters, nesting, exact and near-duplicate clones, import cycles, dead code, comment noise, churn | all three — **the only layer `guard` uses** |
+| L2 local | `lizard`, `jscpd`, `madge`, `vulture`, `tree-sitter` (Kotlin and Swift), `git`, a Python AST pass, `tokenize` and a brace-comment scanner, direct file reads | size, token cost, cyclomatic complexity, parameters, nesting, exact and near-duplicate clones, import cycles, dead code, comment noise, churn | all three — **the only layer `guard` uses** |
 | L2 platform linters | SwiftLint, detekt — the version and config the repository pins | the repository's own linter issues, inline suppressions, baselines | `audit` only |
+| L2 build linters (`--build`, opt-in) | Android Lint, Periphery — run in a temporary clone of `HEAD` | the repository's own Android Lint issues after its baseline, Periphery's unused declarations | `audit` only, minutes to an hour |
 | L3 derived | this plugin's own code over L2 | churn × complexity hotspots, symbol-name collisions, edit fan-out | `audit` only |
 
 **L1 is required for `audit`.** Reliability, security, coverage, maintainability rating and
@@ -75,10 +76,17 @@ cognitive complexity come only from Sonar, and P0 is defined by that evidence, s
 it is not worth reading. `scripts/sonar_ready.py` brings Sonar up before anything is measured; if it
 cannot, the audit stops with the reason and one fix command. `guard` stays Sonar-free.
 
-**Nesting depth is measured for Python only.** The plugin computes it from the same AST pass that
-measures imports and symbols. For every other language nesting is reported as not measured:
-lizard's nesting counter carries over from one file to the next within a run, so a TypeScript
-function's depth would depend on which file was measured before it.
+**Nesting depth is measured for Python, Kotlin and Swift.** The plugin computes it from its own
+parsers: the Python AST pass that measures imports and symbols, and a tree-sitter pass for Kotlin
+and Swift (a `when` or `switch` is one level, lambdas are transparent). For every other language
+nesting is reported as not measured: lizard's nesting counter carries over from one file to the next
+within a run, so a TypeScript function's depth would depend on which file was measured before it.
+
+**Kotlin and Swift also get an import graph and dead-code candidates** from the same tree-sitter
+pass, by names and without a build. A Kotlin or Swift import cycle becomes a finding from 10 files:
+a module compiles as a whole, so smaller cycles inside one are normal and stay in the data only.
+`audit` can also run Android Lint and Periphery with `--build`, in a temporary clone of the
+committed `HEAD` that never touches your checkout; it is off by default.
 
 ## Default thresholds — profile `agent`
 
@@ -106,7 +114,10 @@ per-run flag.
 | Docker | SonarQube, which `audit` requires | `audit` stops with an install hint; on macOS a stopped Docker Desktop is started automatically |
 | `pre-commit` | activating the `guard` hook | `guard install` reports and stops before writing anything |
 
-`jscpd`, `madge`, and `vulture` sharpen individual `audit` findings (exact clones, JS/TS import
+`tree-sitter` (with the Kotlin and Swift grammars) gives nesting, import graphs and dead-code
+candidates for those two languages. It is installed with `--install-missing` (which the `audit`'s
+`--update-tools` implies), into a venv of its own, from sha256-pinned wheels; without it Kotlin and Swift are reported as not measured for
+those three. `jscpd`, `madge`, and `vulture` sharpen individual `audit` findings (exact clones, JS/TS import
 graphs, Python dead code) and are installed the same way as `lizard` when missing; every audit
 brings all of them to the latest stable release first (a failed update keeps the installed one); their absence
 narrows one finding, not the whole audit. Each run probes only the tools its requested layers can
