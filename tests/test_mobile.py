@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,6 +61,22 @@ class KotlinGraphTests(unittest.TestCase):
         rows = [kt("a/A.kt", "p.a", [decl("A")], idents=["A"],
                    imports=[("com.google.Gson", False)])]
         self.assertEqual(M.kotlin_graph(rows), {"a/A.kt": []})
+
+    def test_name_declared_in_several_files_of_a_package_is_skipped_and_counted(self):
+        # Mapper files each declare their own `fun X.toUi()`: no edge between them.
+        rows = [kt("a/M1.kt", "p.a", [decl("toUi", "function")], idents=["toUi"]),
+                kt("a/M2.kt", "p.a", [decl("toUi", "function")], idents=["toUi"]),
+                kt("b/U.kt", "p.b", [decl("U")], idents=["toUi"], imports=[("p.a", True)]),
+                kt("c/E.kt", "p.c", [decl("E")], imports=[("p.a.toUi", False)])]
+        stats = M.collections.Counter()
+        graph = M.kotlin_graph(rows, stats)
+        self.assertEqual(graph["a/M1.kt"], [])
+        self.assertEqual(graph["a/M2.kt"], [])
+        self.assertEqual(graph["b/U.kt"], [])
+        self.assertEqual(graph["c/E.kt"], ["a/M1.kt", "a/M2.kt"])      # explicit import stays
+        self.assertEqual(stats["kotlin_ambiguous"], 3)
+        out = M.measure_graph({r["file"]: r for r in rows}, 10)
+        self.assertEqual(out["stats"]["kotlin_ambiguous_names_skipped"], 3)
 
     def test_member_declarations_do_not_create_edges(self):
         rows = [kt("a/A.kt", "p.a", [decl("A")], idents=["run"]),
@@ -135,7 +152,7 @@ class MeasureGraphTests(unittest.TestCase):
                  "degree": [{"module": "a", "fan_out": 1, "fan_in": 1}],
                  "cycle_min_files": {"kotlin": 10, "swift": 10}, "stats": {}}
         empty = {"status": "not_measured", "languages_measured": [],
-                 "reason": "no Python sources", "cycles": [], "degree": []}
+                 "reason": M._pyast.NO_PYTHON_REASON, "cycles": [], "degree": []}
         merged = M.merge_into_imports(empty, graph)
         self.assertEqual(merged["status"], "measured")
         self.assertIsNone(merged["reason"])
@@ -148,6 +165,17 @@ class MeasureGraphTests(unittest.TestCase):
         self.assertEqual(merged["status"], "partial")
         self.assertEqual(merged["languages_measured"], ["kotlin", "python"])
         self.assertEqual(len(merged["cycles"]), 2)
+
+    def test_merge_keeps_a_madge_failure_as_partial(self):
+        graph = {"languages_measured": ["kotlin"], "cycles": [], "degree": [],
+                 "cycle_min_files": {"kotlin": 10, "swift": 10}, "stats": {}}
+        reason = M._pyast.NO_PYTHON_REASON + "; madge unavailable: not installed"
+        layer = {"status": "not_measured", "languages_measured": [], "reason": reason,
+                 "cycles": [], "degree": []}
+        merged = M.merge_into_imports(layer, graph)
+        self.assertEqual(merged["status"], "partial")
+        self.assertEqual(merged["reason"], reason)
+        self.assertEqual(merged["languages_measured"], ["kotlin"])
 
 
 class CycleFindingsTests(unittest.TestCase):
@@ -182,13 +210,23 @@ class CycleFindingsTests(unittest.TestCase):
         self.assertEqual({f["threshold"] for f in out}, {2})
 
 
+def _git_add_all(root):
+    subprocess.run(["git", "init", "-q"], cwd=str(root), check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(root), check=True, capture_output=True)
+
+
 class DeadSymbolsTests(unittest.TestCase):
-    def run_dead(self, rows, source=None, resources=None):
+    def run_dead(self, rows, source=None, resources=None, untracked=None, max_bytes=None):
         by = {r["file"]: r for r in rows}
         with tempfile.TemporaryDirectory() as tmp:
-            for name, text in (resources or {}).items():
-                (Path(tmp) / name).write_text(text)
-            return M.dead_symbols(by, tmp, source if source is not None else list(by))
+            for files in (resources, untracked):
+                for name, text in (files or {}).items():
+                    (Path(tmp) / name).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(tmp) / name).write_text(text)
+                if files is resources:
+                    _git_add_all(tmp)
+            return M.dead_symbols(by, tmp, source if source is not None else list(by),
+                                  max_bytes=max_bytes)
 
     def names(self, symbols):
         return sorted(s["name"] for s in symbols)
@@ -248,6 +286,26 @@ class DeadSymbolsTests(unittest.TestCase):
         self.assertEqual(langs, ["swift"])
         self.assertEqual(self.names(symbols), ["derived"])
 
+    def test_kotlin_property_read_from_java_through_its_accessors_is_used(self):
+        rows = [kt("a/A.kt", "p", [decl("count", "property", "member", "A"),
+                                   decl("label", "property", "member", "A"),
+                                   decl("enabled", "property", "member", "A"),
+                                   decl("unread", "property", "member", "A"),
+                                   decl("isOpen", "property", "member", "A"),
+                                   decl("getOther", "function", "member", "A")],
+                   idents=["A"])]
+        java = "a.getCount(); a.setLabel(x); a.isEnabled(); a.getGetOther(); a.setOpen(true);"
+        symbols, _, _ = self.run_dead(rows, resources={"U.java": java})
+        self.assertEqual(self.names(symbols), ["getOther", "unread"])
+
+    def test_swift_coding_keys_is_a_convention_name(self):
+        # Codable reads `enum CodingKeys` by name; nothing in the code mentions it.
+        decls = [decl("Dto", "type"), decl("CodingKeys", "type", "member", "Dto",
+                                           inherits=["String", "CodingKey"])]
+        symbols, _, skipped = self.run_dead([sw("Dto.swift", decls, ["Dto"])])
+        self.assertEqual(symbols, [])
+        self.assertEqual(skipped["convention name"], 1)
+
     def test_swift_preview_provider_is_skipped(self):
         d = decl("Foo_Previews", "type", inherits=["PreviewProvider"])
         symbols, _, _ = self.run_dead([sw("P.swift", [d])])
@@ -269,6 +327,28 @@ class DeadSymbolsTests(unittest.TestCase):
         rows = [kt("A.kt", "p", [decl("Cell")])]
         symbols, _, _ = self.run_dead(rows, resources={"Main.storyboard": "customClass='Cell'"})
         self.assertEqual(self.names(symbols), ["Cell"])
+
+    def test_tracked_code_files_outside_the_scan_count_as_use(self):
+        # A generated (or too large, or excluded) file is not in the scan, yet
+        # it is compiled with the module and uses the names it mentions.
+        rows = [kt("a/A.kt", "p", [decl("Used"), decl("Gone")]),
+                sw("s/S.swift", [decl("SwiftUsed")])]
+        resources = {"gen/Generated.kt": "// Generated by X\nval x = Used()\n",
+                     "build.gradle.kts": "plugins { id(\"x\") }\n",
+                     "gen/Gen.swift": "let y = SwiftUsed()\n",
+                     # Scanned files are read through their scan rows only.
+                     "a/A.kt": "class Used\nclass Gone\n"}
+        symbols, _, _ = self.run_dead(rows, resources=resources)
+        self.assertEqual(self.names(symbols), ["Gone"])
+
+    def test_untracked_and_oversized_resources_are_not_read(self):
+        # .build/ (SPM checkouts) and ignored folders depend on the machine;
+        # a resource over the size cap is a vendored blob, not the project.
+        rows = [sw("S.swift", [decl("Hidden"), decl("Big"), decl("Seen")])]
+        symbols, _, _ = self.run_dead(
+            rows, resources={"Seen.plist": "Seen", "big.json": "Big " + "x" * 100},
+            untracked={".build/checkouts/Lib/x.h": "Hidden"}, max_bytes=50)
+        self.assertEqual(self.names(symbols), ["Big", "Hidden"])
 
     def test_build_directories_are_not_read_as_resources(self):
         rows = [kt("A.kt", "p", [decl("Gen")])]

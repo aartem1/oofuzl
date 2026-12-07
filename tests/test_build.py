@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -176,6 +177,107 @@ class CloneTests(unittest.TestCase):
         self.assertTrue((clone / "Carthage" / "Build" / "f").is_file())
         self.assertTrue((self.repo / "Carthage" / "Build" / "f").is_file())
 
+    def test_fallback_copy_after_a_failed_clone_copy_does_not_nest(self):
+        work, clone, _ = B.make_clone(self.repo)
+        self.addCleanup(shutil.rmtree, str(work), True)
+        real, calls = B._externals._run, []
+
+        def run(argv, timeout=None, cwd=None):
+            calls.append(argv)
+            if len(calls) == 1:             # `cp -cR` stopped half way
+                Path(argv[-1]).mkdir(parents=True)
+                (Path(argv[-1]) / "partial").write_text("1")
+                return subprocess.CompletedProcess(argv, 1, "", "cp: clonefile failed")
+            return real(argv, timeout=timeout, cwd=cwd)
+        with unittest.mock.patch.object(B._externals, "_run", run):
+            self.assertEqual(B.copy_prepared(self.repo, clone, ["Carthage/"]), ["Carthage"])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue((clone / "Carthage" / "Build" / "f").is_file())
+        self.assertFalse((clone / "Carthage" / "Carthage").exists())
+        self.assertFalse((clone / "Carthage" / "partial").exists())
+
+
+class MeasureBuildTests(unittest.TestCase):
+    """`measure_build` around the linters: the commit it built, errors."""
+
+    def setUp(self):
+        self.repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.repo), True)
+        _git(self.repo, "init", "-q")
+        (self.repo / "a.txt").write_text("committed\n")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-q", "-m", "c")
+        self.head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(self.repo),
+                                   capture_output=True, text=True).stdout.strip()
+
+    def build(self, **kw):
+        lint_doc = {"ran": True, "version": "8.10.1", "reason": None}
+        with unittest.mock.patch.object(B, "run_android_lint",
+                                        lambda *a: (dict(lint_doc), [])):
+            return B.measure_build(self.repo, [], {"android_lint": True}, **kw)
+
+    def test_uncommitted_changes_are_named_with_the_commit_built(self):
+        (self.repo / "a.txt").write_text("dirty\n")
+        doc = self.build()["android_lint"][0]
+        self.assertIn("built from commit %s" % self.head[:12], doc["reason"])
+        self.assertIn("uncommitted changes are not in the build", doc["reason"])
+
+    def test_a_clean_checkout_has_no_note(self):
+        (self.repo / "untracked.txt").write_text("not in git\n")
+        self.assertIsNone(self.build()["android_lint"][0]["reason"])
+
+    def test_an_os_error_is_a_reason_not_an_exception(self):
+        with unittest.mock.patch.object(B.tempfile, "mkdtemp",
+                                        side_effect=OSError(28, "No space left on device")):
+            result = self.build()
+        doc, issues = result["android_lint"]
+        self.assertFalse(doc["ran"])
+        self.assertIn("No space left on device", doc["reason"])
+        self.assertEqual(issues, [])
+
+    def test_install_missing_reaches_periphery(self):
+        seen = {}
+
+        def periphery(repo_root, clone, tracked, log_dir, runner=None, install_missing=False):
+            seen["install_missing"] = install_missing
+            return {"ran": False, "reason": "x"}, []
+        with unittest.mock.patch.object(B, "run_periphery", periphery):
+            B.measure_build(self.repo, [], {"periphery": True}, install_missing=True)
+        self.assertEqual(seen, {"install_missing": True})
+
+
+class ProcessGroupTests(unittest.TestCase):
+    """A timeout kills what the build started, not only the direct child."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+
+    def assert_grandchild_dead(self):
+        pid = int((self.tmp / "pid").read_text())
+        for _ in range(40):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail("the grandchild outlived the timeout")
+
+    def argv(self):
+        return ["sh", "-c", "sleep 30 & echo $! > pid; wait"]
+
+    def test_run_logged_kills_the_whole_group(self):
+        code = B._run_logged(self.argv(), self.tmp, dict(os.environ), 1, self.tmp / "log")
+        self.assertIsNone(code)
+        self.assert_grandchild_dead()
+
+    def test_run_to_kills_the_whole_group(self):
+        code = B._run_to(self.argv(), self.tmp, dict(os.environ), 1, self.tmp / "out",
+                         self.tmp / "log", B._run_logged)
+        self.assertIsNone(code)
+        self.assert_grandchild_dead()
+
 
 class MeasureLintBuildTests(unittest.TestCase):
     def setUp(self):
@@ -200,7 +302,7 @@ class MeasureLintBuildTests(unittest.TestCase):
                "reason": None}
         layer, tools = L.measure_lint(
             self.repo, self.inventory, tracked=self.tracked, build=True,
-            builder=lambda repo, tracked, found: {"android_lint": (doc, [issue])})
+            builder=lambda repo, tracked, found, **kw: {"android_lint": (doc, [issue])})
         self.assertEqual(layer["not_run"], [])
         self.assertEqual(layer["status"], "measured")
         self.assertEqual(layer["linters"]["android_lint"]["violations"], 1)
@@ -210,9 +312,29 @@ class MeasureLintBuildTests(unittest.TestCase):
         doc = {"ran": False, "reason": "build not run: git clone failed"}
         layer, _ = L.measure_lint(
             self.repo, self.inventory, tracked=self.tracked, build=True,
-            builder=lambda *a: {"android_lint": (doc, [])})
+            builder=lambda *a, **kw: {"android_lint": (doc, [])})
         self.assertEqual(layer["status"], "not_measured")
         self.assertIn("git clone failed", layer["reason"])
+
+    def test_install_missing_reaches_the_builder(self):
+        seen = {}
+
+        def builder(repo, tracked, found, install_missing=False):
+            seen["install_missing"] = install_missing
+            return {}
+        L.measure_lint(self.repo, self.inventory, tracked=self.tracked, build=True,
+                       install_missing=True, builder=builder)
+        self.assertEqual(seen, {"install_missing": True})
+
+    def test_with_build_periphery_names_the_swiftlint_analyzer_not_run(self):
+        (self.repo / ".periphery.yml").write_text("x\n")
+        doc = {"ran": True, "version": "3.2.0", "reason": None}
+        layer, _ = L.measure_lint(
+            self.repo, self.inventory, tracked=self.tracked + [".periphery.yml"], build=True,
+            builder=lambda *a, **kw: {"periphery": (doc, [])})
+        self.assertEqual(layer["not_run"], [L.SWIFTLINT_ANALYZER_REASON])
+        self.assertIn("xcodebuild", L.SWIFTLINT_ANALYZER_REASON)
+        self.assertIn(L.SWIFTLINT_ANALYZER_REASON, layer["reason"])
 
 
 class PeripheryTests(unittest.TestCase):
@@ -227,6 +349,63 @@ class PeripheryTests(unittest.TestCase):
             argv, reason = B.periphery_argv("3.2.0")
         self.assertIsNone(argv)
         self.assertIn("3.2.0", reason)
+
+    def mint(self, installed, install_missing):
+        calls = []
+
+        def run(argv, timeout=None, cwd=None):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0 if installed else 1,
+                                               "/x/periphery\n" if installed else "", "")
+        which = lambda name: "/opt/homebrew/bin/mint" if name == "mint" else None  # noqa: E731
+        with unittest.mock.patch.object(B.shutil, "which", which), \
+                unittest.mock.patch.object(B._externals, "_run", run):
+            return B.periphery_argv("3.2.0", install_missing=install_missing), calls
+
+    def test_mint_does_not_build_periphery_without_install_missing(self):
+        (argv, reason), calls = self.mint(installed=False, install_missing=False)
+        self.assertIsNone(argv)
+        self.assertEqual(reason, "periphery 3.2.0 is not installed in mint; --install-missing "
+                                 "lets mint build it")
+        self.assertEqual(calls, [["mint", "which", "peripheryapp/periphery@3.2.0"]])
+
+    def test_mint_runs_an_installed_or_allowed_periphery(self):
+        run_argv = ["mint", "run", "peripheryapp/periphery@3.2.0", "periphery"]
+        self.assertEqual(self.mint(installed=True, install_missing=False)[0], (run_argv, None))
+        self.assertEqual(self.mint(installed=False, install_missing=True)[0], (run_argv, None))
+
+
+class RunPeripheryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        patcher = unittest.mock.patch.object(B, "periphery_argv",
+                                             lambda version, install_missing=False:
+                                             (["periphery"], None))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def scan(self, stdout, code):
+        def run(argv, cwd, env, timeout, out):
+            Path(out).write_text(stdout)
+            return code
+        return B.run_periphery(self.tmp, self.tmp, [], self.tmp, runner=run)
+
+    def test_strict_exit_with_json_results_is_a_result(self):
+        # `strict: true` in .periphery.yml exits 1 when it finds unused code.
+        out = '[{"kind": "function", "name": "f()", "hints": ["unused"], ' \
+              '"location": "%s/A.swift:3:5"}]' % self.tmp
+        doc, issues = self.scan(out, 1)
+        self.assertTrue(doc["ran"])
+        self.assertEqual(doc["violations"], 1)
+        self.assertEqual(issues[0]["file"], "A.swift")
+        self.assertEqual(issues[0]["line"], 3)
+
+    def test_failure_without_json_is_a_reason(self):
+        doc, issues = self.scan("", 1)
+        self.assertFalse(doc["ran"])
+        self.assertIn("exit 1", doc["reason"])
+        self.assertEqual(issues, [])
 
 
 import unittest.mock  # noqa: E402

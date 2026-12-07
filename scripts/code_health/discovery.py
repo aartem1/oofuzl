@@ -146,6 +146,13 @@ def _walk(repo_root):
     return sorted(found)
 
 
+def tracked_files(repo_root):
+    """git's tracked files, or every file outside `WALK_SKIP_DIRS` when
+    `repo_root` is not a git checkout."""
+    files = _git_tracked(repo_root)
+    return files if files is not None else _walk(Path(repo_root))
+
+
 def _head(abs_path):
     """The first bytes of a file, or None when it cannot be read."""
     try:

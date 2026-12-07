@@ -10,6 +10,9 @@ import collections
 import os
 import re
 
+from . import discovery as _discovery
+from . import pyast as _pyast
+
 # File cycles inside one module are legal in Kotlin and Swift: the compiler
 # builds the whole module at once. A cycle of tens of files is what an agent
 # has to read as a whole. hh-android: 470 cycles, 39 of 10+ files; ios-apps:
@@ -43,9 +46,21 @@ def _module_of(path):
     return "/".join(parts[:-1])
 
 
-def kotlin_graph(rows):
-    """`{file: sorted files it depends on}` over Kotlin rows."""
+def kotlin_graph(rows, stats=None):
+    """`{file: sorted files it depends on}` over Kotlin rows. Through the
+    file's own package and wildcard imports, a name declared in several files
+    of one package (mapper extensions `fun X.toUi()` in every feature file)
+    is skipped (`stats` `kotlin_ambiguous` counts the skips); an explicit
+    import of it still links every declaring file."""
     rows = _scanned(rows)
+
+    def link(f, pkg, used):
+        for name in used & set(pkg):
+            if len(pkg[name]) == 1:
+                graph[f] |= pkg[name]
+            elif stats is not None:
+                stats["kotlin_ambiguous"] += 1
+
     graph = {r["file"]: set() for r in rows}
     top = collections.defaultdict(set)          # (package, name) -> files
     by_pkg = collections.defaultdict(lambda: collections.defaultdict(set))
@@ -59,9 +74,7 @@ def kotlin_graph(rows):
         for imp in r.get("imports") or []:
             path = imp["path"]
             if imp["wildcard"]:
-                pkg = by_pkg.get(path, {})
-                for name in used & set(pkg):
-                    graph[f] |= pkg[name]
+                link(f, by_pkg.get(path, {}), used)
                 continue
             parts = path.split(".")
             # Longest package prefix that has a top-level declaration of the
@@ -71,9 +84,7 @@ def kotlin_graph(rows):
                 if hit:
                     graph[f] |= hit
                     break
-        own = by_pkg.get(r.get("package"), {})
-        for name in used & set(own):
-            graph[f] |= own[name]
+        link(f, by_pkg.get(r.get("package"), {}), used)
         graph[f].discard(f)
     return {f: sorted(v) for f, v in graph.items()}
 
@@ -171,7 +182,7 @@ def measure_graph(rows_by_file, cycle_min_files=CYCLE_MIN_FILES):
     languages = []
     if by_lang["kotlin"]:
         languages.append("kotlin")
-        graph.update(kotlin_graph(by_lang["kotlin"]))
+        graph.update(kotlin_graph(by_lang["kotlin"], stats))
     if by_lang["swift"]:
         languages.append("swift")
         graph.update(swift_graph(by_lang["swift"], stats))
@@ -187,7 +198,8 @@ def measure_graph(rows_by_file, cycle_min_files=CYCLE_MIN_FILES):
         "cycle_min_files": {"kotlin": cycle_min_files, "swift": cycle_min_files},
         "stats": {"edges": sum(len(v) for v in graph.values()),
                   "files": len(graph),
-                  "swift_ambiguous_names_skipped": stats["ambiguous"]},
+                  "swift_ambiguous_names_skipped": stats["ambiguous"],
+                  "kotlin_ambiguous_names_skipped": stats["kotlin_ambiguous"]},
     }
 
 
@@ -205,8 +217,13 @@ def merge_into_imports(imports_layer, graph_result):
     imports_layer["cycle_min_files"] = thresholds
     imports_layer["graph_stats"] = graph_result["stats"]
     if imports_layer.get("status") == "not_measured":
-        imports_layer["status"] = "measured"
-        imports_layer["reason"] = None
+        # The Python pass says it had nothing to read; any other reason (madge
+        # failed) stays, now as a partial result.
+        if imports_layer.get("reason") in (None, _pyast.NO_PYTHON_REASON):
+            imports_layer["status"] = "measured"
+            imports_layer["reason"] = None
+        else:
+            imports_layer["status"] = "partial"
     return imports_layer
 
 
@@ -214,7 +231,7 @@ def merge_into_imports(imports_layer, graph_result):
 
 # Files that can refer to a Kotlin or Swift name without being Kotlin/Swift.
 _RESOURCE_EXT = {
-    "kotlin": (".java", ".xml", ".pro", ".kts", ".gradle", ".txt"),
+    "kotlin": (".java", ".xml", ".pro", ".gradle", ".txt"),
     "swift": (".storyboard", ".xib", ".plist", ".m", ".h", ".mm", ".strings",
               ".yml", ".yaml", ".json", ".stencil"),
 }
@@ -235,32 +252,47 @@ _SWIFT_ENTRY = {
 # Names the system calls: SwiftUI, Codable, Hashable, CustomStringConvertible.
 _SWIFT_NAMES = {"body", "previews", "makeBody", "makeUIView", "updateUIView",
                 "makeUIViewController", "updateUIViewController", "makeCoordinator",
-                "hash", "encode", "description"}
+                "hash", "encode", "description", "CodingKeys"}
 
 
-def _resource_words(repo_root, languages):
+def _usage_words(repo_root, languages, scanned, max_bytes=None):
+    """Words of the tracked files that can use a Kotlin or Swift name but
+    have no scan row: resources up to `max_bytes`, and every Kotlin/Swift
+    file the scan does not hold (generated, too large, excluded) whatever its
+    size -- it is compiled with the module. Only tracked files: ignored
+    folders (`.build`, `node_modules`) depend on the machine."""
     words = {lang: set() for lang in languages}
-    exts = {lang: _RESOURCE_EXT[lang] for lang in languages}
-    for base, dirs, files in os.walk(repo_root):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
-        for name in files:
-            for lang, ext in exts.items():
-                if name.endswith(ext):
-                    try:
-                        with open(os.path.join(base, name), encoding="utf-8",
-                                  errors="replace") as fh:
-                            words[lang].update(_WORD.findall(fh.read()))
-                    except OSError:
-                        pass
+    for rel in _discovery.tracked_files(repo_root):
+        if any(part in _SKIP_DIRS for part in rel.split("/")[:-1]) or rel in scanned:
+            continue
+        own = language_of(rel)
+        if own is not None:
+            targets, cap = ([own] if own in words else []), None
+        else:
+            targets, cap = [lang for lang in languages if rel.endswith(_RESOURCE_EXT[lang])], \
+                max_bytes
+        path = os.path.join(str(repo_root), rel)
+        if not targets or os.path.islink(path):
+            continue
+        try:
+            if cap is not None and os.path.getsize(path) > cap:
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                found = _WORD.findall(fh.read())
+        except OSError:
+            continue
+        for lang in targets:
+            words[lang].update(found)
     return words
 
 
-def dead_symbols(rows_by_file, repo_root, inventory_source):
+def dead_symbols(rows_by_file, repo_root, inventory_source, max_bytes=None):
     """Name-based dead-code candidates in Kotlin and Swift.
 
     Returns `(symbols, languages_measured, skipped_counts)`. A symbol is a
     declaration whose name appears nowhere else: not in any scanned file
-    (tests count as use) and not in a resource file. Only files in
+    (tests count as use), not in a tracked Kotlin/Swift file the scan does not
+    hold and not in a tracked resource file up to `max_bytes`. Only files in
     `inventory_source` are candidates; the rest of `rows_by_file` only
     supplies usage. Confidence is 100, or 60 for a member of a type that
     inherits a name missing from the repository (an external protocol or
@@ -271,7 +303,7 @@ def dead_symbols(rows_by_file, repo_root, inventory_source):
     languages = sorted({language_of(p) for p in scanned})
     if not languages:
         return [], [], {}
-    resources = _resource_words(repo_root, languages)
+    resources = _usage_words(repo_root, languages, scanned, max_bytes)
     used = {lang: set(resources[lang]) for lang in languages}
     for path, row in scanned.items():
         used[language_of(path)].update(row["identifiers"])
@@ -303,6 +335,15 @@ def dead_symbols(rows_by_file, repo_root, inventory_source):
             mods, anns = set(d["modifiers"]), set(d["annotations"])
             if name in used[lang] or name.startswith("`"):
                 continue
+            if lang == "kotlin" and d["kind"] == "property" and name[:1].isalpha():
+                # Java reads a Kotlin property `count` as getCount()/setCount()/isCount(),
+                # and writes `isOpen` through setOpen().
+                cap = name[0].upper() + name[1:]
+                accessors = {prefix + cap for prefix in ("get", "set", "is")}
+                if re.match(r"is[A-Z]", name):
+                    accessors.add("set" + name[2:])
+                if accessors & used[lang]:
+                    continue
             if mods & {"override", "operator", "dynamic"}:
                 skipped["override/operator"] += 1
             elif anns & entry or any("Preview" in a for a in anns):

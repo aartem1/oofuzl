@@ -128,7 +128,8 @@ def build_document(args):
         layers["dead"] = EX.run_dead(repo_root, inventory,
                                      {"vulture": tools["vulture"]})
         if scan:
-            symbols, languages, skipped = MOB.dead_symbols(scan, repo_root, inventory.source)
+            symbols, languages, skipped = MOB.dead_symbols(scan, repo_root, inventory.source,
+                                                           cfg["max_file_bytes"])
             MOB.merge_into_dead(layers["dead"], symbols, languages, skipped)
         _note_uncovered(layers["dead"], inventory, "no dead-code tool", scan_reason)
         all_findings.extend(F.dead_findings(layers["dead"]))

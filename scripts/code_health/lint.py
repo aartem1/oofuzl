@@ -37,6 +37,8 @@ RUN_TIMEOUT = 1800
 NO_LINTER_REASON = "no platform linter configured (.swiftlint.yml, detekt config)"
 ANDROID_LINT_REASON = "Android Lint needs a Gradle build and was not run (./gradlew lint)"
 PERIPHERY_REASON = "Periphery (Swift dead code) needs an Xcode build and was not run"
+SWIFTLINT_ANALYZER_REASON = ("SwiftLint analyzer rules need a full xcodebuild compile log and "
+                             "were not run (not implemented)")
 
 # Top-level sections of a detekt config that the CLI itself knows. Anything
 # else is a rule set from a detekt plugin (ktlint wrapper, Compose rules, the
@@ -60,8 +62,7 @@ def tools_dir():
 # --------------------------------------------------------------------- detection
 
 def _tracked(repo_root):
-    files = _discovery._git_tracked(repo_root)
-    return files if files is not None else _discovery._walk(Path(repo_root))
+    return _discovery.tracked_files(repo_root)
 
 
 def _under_build(path):
@@ -828,10 +829,13 @@ def measure_lint(repo_root, inventory, install_missing=False, tracked=None, buil
             not_run.append(ANDROID_LINT_REASON)
         if found["periphery"]:
             not_run.append(PERIPHERY_REASON)
+    if found["periphery"]:
+        not_run.append(SWIFTLINT_ANALYZER_REASON)
     built = {}
     if build and (found["android_lint"] or found["periphery"]):
         from . import build as _build
-        built = (builder or _build.measure_build)(repo_root, tracked, found)
+        built = (builder or _build.measure_build)(repo_root, tracked, found,
+                                                  install_missing=install_missing)
     if not (found["swiftlint"] or found["detekt"] or built):
         if not not_run:
             return {"status": "not_measured", "reason": NO_LINTER_REASON,

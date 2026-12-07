@@ -1147,7 +1147,8 @@ class LayerTests(PatchCase):
         self.assertIn("Periphery (Swift dead code) needs an Xcode build and was not run",
                       layer["reason"])
         self.assertEqual(layer["not_run"],
-                         ["Periphery (Swift dead code) needs an Xcode build and was not run"])
+                         ["Periphery (Swift dead code) needs an Xcode build and was not run",
+                          L.SWIFTLINT_ANALYZER_REASON])
 
     def test_android_lint_is_named_with_the_command(self):
         layer, _ = self.layer(".swiftlint.yml", "app/src/main/AndroidManifest.xml")

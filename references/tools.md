@@ -443,9 +443,12 @@ configure.
 
 **Periphery** (`.periphery.yml` exists):
 
-- The version comes from `Mintfile` (`peripheryapp/periphery@X`) and runs as `mint run`. Without
-  `mint`, a `periphery` on PATH is used only when its version equals the pin; any other case is a
-  reason.
+- The version comes from `Mintfile` (`peripheryapp/periphery@X`) and runs as `mint run`. `mint run`
+  builds a package it does not have, so without `--install-missing` a version `mint which` does not
+  find is a reason. Without `mint`, a `periphery` on PATH is used only when its version equals the
+  pin; any other case is a reason.
+- `strict: true` in `.periphery.yml` makes the scan exit 1 when it finds unused code; the JSON on
+  stdout is still the result. Only a run without a JSON array is a failure.
 - A Tuist project (`Tuist.swift`, `Workspace.swift`, `Project.swift` or `Tuist/Config.swift` tracked)
   first runs `tuist install` and `tuist generate --no-open` in the clone. No `tuist` on PATH is a
   reason. The plugin never downloads tuist.

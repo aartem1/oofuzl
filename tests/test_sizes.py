@@ -324,6 +324,38 @@ class ScanMergeTests(unittest.TestCase):
         self.assertEqual(layer["nesting_source"]["swift_matched"], 1)
         self.assertEqual(layer["nesting_source"]["parse_error_functions"], 1)
 
+    def test_kotlin_parse_error_file_keeps_lizard_rows_no_scan_function_covers(self):
+        # tree-sitter-kotlin 1.1.0 does not know `$$"..."` strings: the whole
+        # file is an error node and the scan finds no function in it.
+        (self.root / "M3.kt").write_text(
+            'package p\nfun d(): String {\n    val s = $$"price $$amount"\n    return s\n}\n'
+            "fun plain(a: Int): Int {\n    for (i in 0..a) { if (i > 2) { return 1 } }\n"
+            "    return 0\n}\n", encoding="utf-8")
+        scan = {"M3.kt": {"file": "M3.kt", "parse_error": True, "functions": []}}
+        layer = self.measure(scan, files=["M3.kt"])
+        rows = {r["function_name"]: r for r in layer["functions"]}
+        self.assertEqual(sorted(rows), ["d", "plain"])
+        self.assertTrue(all(r["nesting"] is None for r in rows.values()))
+        self.assertEqual(layer["nesting_source"]["not_measured"], 2)
+        self.assertEqual(layer["nesting_source"]["kotlin_rows"], 0)
+
+        scan["M3.kt"]["functions"] = [_scan_func("plain", 6, 9, 2)]
+        layer = self.measure(scan, files=["M3.kt"])
+        self.assertEqual(sorted((r["function_name"], r["nesting"]) for r in layer["functions"]),
+                         [("d", None), ("plain", 2)])
+        self.assertEqual(layer["nesting_source"]["not_measured"], 1)
+
+    def test_swift_function_with_an_attribute_line_takes_nesting(self):
+        # tree-sitter starts the function at `@objc`, lizard at `func`.
+        (self.root / "Tap.swift").write_text(
+            "@objc\nfunc tapped() {\n    if true { print(1) }\n}\n", encoding="utf-8")
+        scan = {"Tap.swift": {"file": "Tap.swift", "functions": [
+            _scan_func("tapped", 1, 4, 1, body_line=2)]}}
+        layer = self.measure(scan, files=["Tap.swift"])
+        self.assertEqual([(r["function_name"], r["nesting"]) for r in layer["functions"]],
+                         [("tapped", 1)])
+        self.assertEqual(layer["nesting_source"]["swift_matched"], 1)
+
     def test_python_keys_of_nesting_source_survive_a_scan(self):
         (self.root / "flat.py").write_text("def flat(x):\n    return x\n", encoding="utf-8")
         scan = {"Box.kt": {"file": "Box.kt", "functions": [_scan_func("render", 2, 4, 1)]}}

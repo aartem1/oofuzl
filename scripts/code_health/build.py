@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -103,22 +104,42 @@ def copy_prepared(repo_root, clone, dirs):
         argv = ["cp", "-cR" if sys.platform == "darwin" else "-R", str(source), str(target)]
         proc = _externals._run(argv, timeout=PREP_TIMEOUT)
         if proc is None or proc.returncode != 0:
+            # A half-made `target` would turn the retry into `target/<name>`.
+            shutil.rmtree(str(target), ignore_errors=True)
             proc = _externals._run(["cp", "-R", str(source), str(target)], timeout=PREP_TIMEOUT)
         if proc is not None and proc.returncode == 0:
             copied.append(rel)
     return copied
 
 
+def _run_group(argv, cwd, env, timeout, stdout, stderr):
+    """The exit code, or None on a timeout or a missing executable. The
+    command gets a session of its own, so a timeout (or an interrupt of
+    measure.py) kills everything it started -- Gradle's and xcodebuild's
+    worker processes -- not only the direct child."""
+    try:
+        proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr,
+                                start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        return proc.wait(timeout=timeout)
+    except BaseException as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return None
+        raise
+
+
 def _run_logged(argv, cwd, env, timeout, log_path):
     """Run with output into a file (Gradle prints megabytes); returns the exit
     code, or None on a timeout or a missing executable."""
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:
-        try:
-            proc = subprocess.run(argv, cwd=str(cwd), env=env, stdout=log,
-                                  stderr=subprocess.STDOUT, timeout=timeout)
-        except (OSError, subprocess.SubprocessError):
-            return None
-    return proc.returncode
+        return _run_group(argv, cwd, env, timeout, log, subprocess.STDOUT)
 
 
 def _tail(path, limit=400):
@@ -310,10 +331,18 @@ def periphery_version(repo_root, tracked):
     return found.group(1) if found else None
 
 
-def periphery_argv(version):
-    """argv prefix that runs Periphery `version`, or `(None, reason)`."""
+def periphery_argv(version, install_missing=False):
+    """argv prefix that runs Periphery `version`, or `(None, reason)`.
+    `mint run` builds a missing package from source (minutes of swift build),
+    so it runs only an installed one unless `install_missing`."""
     if version and shutil.which("mint"):
-        return ["mint", "run", "peripheryapp/periphery@%s" % version, "periphery"], None
+        package = "peripheryapp/periphery@%s" % version
+        if not install_missing:
+            proc = _externals._run(["mint", "which", package], timeout=60)
+            if proc is None or proc.returncode != 0:
+                return None, ("periphery %s is not installed in mint; --install-missing lets "
+                              "mint build it" % version)
+        return ["mint", "run", package, "periphery"], None
     binary = shutil.which("periphery")
     if binary:
         proc = _externals._run([binary, "version"], timeout=60)
@@ -355,12 +384,12 @@ def parse_periphery(text, clone):
     return issues
 
 
-def run_periphery(repo_root, clone, tracked, log_dir, runner=None):
+def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missing=False):
     """`(linter_doc, issues)`: prepare the Xcode project, then scan."""
     version = periphery_version(repo_root, tracked)
     doc = {"ran": False, "version": version, "source": "Mintfile" if version else None,
            "config": ".periphery.yml"}
-    prefix, reason = periphery_argv(version)
+    prefix, reason = periphery_argv(version, install_missing)
     if prefix is None:
         doc["reason"] = reason
         return doc, []
@@ -389,7 +418,16 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None):
     argv = prefix + ["scan", "--format", "json", "--quiet", "--",
                      "-destination", "generic/platform=iOS Simulator"]
     code = _run_to(argv, clone, env, XCODE_TIMEOUT, out, log, run)
-    if code != 0:
+    issues, unreadable = None, None
+    if code is not None:
+        # `strict: true` in .periphery.yml exits 1 when it finds unused code,
+        # with the full results on stdout: a JSON array is the result whatever
+        # the exit code.
+        try:
+            issues = parse_periphery(out.read_text(encoding="utf-8"), clone)
+        except (ValueError, OSError) as exc:
+            unreadable = exc
+    if issues is None and code != 0:
         doc["reason"] = "periphery scan failed (exit %s): %s" % (code, _tail(log))
         tuist = doc.get("tuist") or {}
         if tuist.get("pinned") and tuist.get("installed") != tuist.get("pinned"):
@@ -399,13 +437,11 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None):
             doc["reason"] += ("; the project was generated by tuist %s, the repository pins %s "
                               "(.tuist-version)" % (tuist.get("installed"), tuist["pinned"]))
         return doc, []
-    try:
-        issues = parse_periphery(out.read_text(encoding="utf-8"), clone)
-    except (ValueError, OSError) as exc:
-        doc["reason"] = "Periphery output unreadable: %s" % _lint._head(str(exc), 160)
+    if issues is None:
+        doc["reason"] = "Periphery output unreadable: %s" % _lint._head(str(unreadable), 160)
         return doc, []
     doc.update({"ran": True, "violations": len(issues), "by_rule": _lint._by_rule(issues),
-                "reason": None})
+                "exit_code": code, "reason": None})
     return doc, issues
 
 
@@ -416,38 +452,57 @@ def _run_to(argv, cwd, env, timeout, out_path, log_path, runner):
         return runner(argv, cwd, env, timeout, out_path)
     with open(out_path, "w", encoding="utf-8") as out, \
             open(log_path, "w", encoding="utf-8", errors="replace") as log:
-        try:
-            proc = subprocess.run(argv, cwd=str(cwd), env=env, stdout=out, stderr=log,
-                                  timeout=timeout)
-        except (OSError, subprocess.SubprocessError):
-            return None
-    return proc.returncode
+        return _run_group(argv, cwd, env, timeout, out, log)
 
 
 # ------------------------------------------------------------------------ layer
 
-def measure_build(repo_root, tracked, found, keep_logs=None):
-    """`{android_lint: (doc, issues), periphery: (doc, issues), clone: {...}}`
-    for the linters `found` (lint.detect) names. Never raises."""
+def uncommitted_note(repo_root):
+    """What the build misses when tracked files differ from HEAD, else None:
+    the clone holds the commit, the other layers read the working copy."""
+    head = _git(["rev-parse", "HEAD"], repo_root)
+    status = _git(["status", "--porcelain", "--untracked-files=no"], repo_root)
+    if head is None or status is None or head.returncode or status.returncode \
+            or not status.stdout.strip():
+        return None
+    return ("built from commit %s; uncommitted changes are not in the build"
+            % head.stdout.strip()[:12])
+
+
+def measure_build(repo_root, tracked, found, keep_logs=None, install_missing=False):
+    """`{android_lint: (doc, issues), periphery: (doc, issues)}` for the
+    linters `found` (lint.detect) names. Never raises: a file system error
+    (no space for the clone, an unreadable folder) is the reason."""
     wanted = [name for name in ("android_lint", "periphery") if found.get(name)]
     result = {}
     if not wanted:
         return result
-    work, clone, reason = make_clone(repo_root)
-    if clone is None:
-        for name in wanted:
-            result[name] = ({"ran": False, "reason": "build not run: %s" % reason}, [])
-        return result
-    logs = Path(keep_logs) if keep_logs else Path(work) / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
+    work = None
     try:
+        work, clone, reason = make_clone(repo_root)
+        if clone is None:
+            for name in wanted:
+                result[name] = ({"ran": False, "reason": "build not run: %s" % reason}, [])
+            return result
+        logs = Path(keep_logs) if keep_logs else Path(work) / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
         copied = copy_prepared(repo_root, clone, prepared_dirs(repo_root))
         if "android_lint" in wanted:
             result["android_lint"] = run_android_lint(repo_root, clone, logs)
         if "periphery" in wanted:
-            result["periphery"] = run_periphery(repo_root, clone, tracked, logs)
+            result["periphery"] = run_periphery(repo_root, clone, tracked, logs,
+                                                install_missing=install_missing)
+        note = uncommitted_note(repo_root)
         for name in wanted:
-            result[name][0]["copied_from_checkout"] = copied
+            doc = result[name][0]
+            doc["copied_from_checkout"] = copied
+            if note:
+                doc["reason"] = "; ".join(x for x in (doc.get("reason"), note) if x)
+    except OSError as exc:
+        for name in wanted:
+            if name not in result:
+                result[name] = ({"ran": False, "reason": "build not run: %s" % exc}, [])
     finally:
-        shutil.rmtree(str(work), ignore_errors=True)
+        if work is not None:
+            shutil.rmtree(str(work), ignore_errors=True)
     return result

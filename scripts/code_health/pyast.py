@@ -362,11 +362,16 @@ def measure_nesting(repo_root, relpaths):
     return rows, errors
 
 
+# The imports layer's reason when this pass has nothing to read;
+# `mobile.merge_into_imports` tells it from a failure by this text.
+NO_PYTHON_REASON = "no Python sources; JS/TS needs madge (see externals)"
+
+
 def measure_imports(repo_root, inventory, cfg):
     relpaths = list(inventory.source) + list(inventory.tests)
     if not any(p.endswith(".py") for p in relpaths):
         return {"status": "not_measured", "languages_measured": [],
-                "reason": "no Python sources; JS/TS needs madge (see externals)",
+                "reason": NO_PYTHON_REASON,
                 "cycles": [], "degree": []}
 
     out = analyze(repo_root, relpaths)

@@ -258,15 +258,20 @@ def _apply_scan(functions, targets, scan):
     Kotlin: lizard's rows for a scanned file are dropped and rebuilt from the
     scan -- lizard reports lambdas as functions and often gets the end of an
     expression-bodied function wrong. A Kotlin file the scan does not hold
-    keeps its lizard rows, `nesting` None.
-    Swift: lizard's rows stay; `nesting` comes from the scan function that
-    starts on the same line, None when there is none.
+    keeps its lizard rows, `nesting` None. In a file with a parse error the
+    grammar may lose whole functions (`$$"..."` strings, `when` guards), so
+    a lizard row no scan function's lines cover stays too, `nesting` None.
+    Swift: lizard's rows stay; `nesting` comes from the scan function whose
+    first lines (`start_line` to `body_line`: tree-sitter starts at an
+    attribute such as `@objc`, lizard at `func`) hold the row's start line,
+    None when there is none.
     A scan function with a parse error has `nesting` None.
 
     Returns `(rows, summary)`; `summary` holds `kotlin_rows`, `swift_matched`,
     `swift_unmatched` (rows with a scan match / without), `parse_error_functions`
     (rows of either language whose scan function has a parse error) and
-    `not_measured` (the rows no scan language covers).
+    `not_measured` (rows no scan covers: other languages, and lizard rows kept
+    in a parse-error Kotlin file).
     """
     def usable(rel):
         row = scan.get(rel)
@@ -278,11 +283,20 @@ def _apply_scan(functions, targets, scan):
             kotlin_files.append(rel)
     scanned = set(kotlin_files)
 
-    swift_by_key = {}
+    def covered(row):
+        """A lizard row of a parse-error Kotlin file that a scan function holds."""
+        return any(f["start_line"] <= row["start_line"] <= f["end_line"]
+                   for f in scan[row["filename"]].get("functions", []))
+
+    swift_funcs = {}
     for rel in dict.fromkeys(targets):
         row = usable(rel) if os.path.splitext(rel)[1] in SWIFT_EXT else None
-        for func in (row or {}).get("functions", []):
-            swift_by_key.setdefault((rel, func["start_line"]), func)
+        swift_funcs[rel] = (row or {}).get("functions", [])
+
+    def swift_match(row):
+        heads = [f for f in swift_funcs.get(row["filename"], [])
+                 if f["start_line"] <= row["start_line"] <= f.get("body_line", f["start_line"])]
+        return max(heads, key=lambda f: f["start_line"]) if heads else None
 
     summary = {"kotlin_rows": 0, "swift_matched": 0, "swift_unmatched": 0,
                "parse_error_functions": 0, "not_measured": 0}
@@ -290,9 +304,12 @@ def _apply_scan(functions, targets, scan):
     for row in functions:
         ext = os.path.splitext(row["filename"])[1]
         if ext in KOTLIN_EXT and row["filename"] in scanned:
-            continue
-        if ext in SWIFT_EXT:
-            func = swift_by_key.get((row["filename"], row["start_line"]))
+            if not scan[row["filename"]].get("parse_error") or covered(row):
+                continue
+            row["nesting"] = None
+            summary["not_measured"] += 1
+        elif ext in SWIFT_EXT:
+            func = swift_match(row)
             if func is None:
                 row["nesting"] = None
                 summary["swift_unmatched"] += 1

@@ -19,4 +19,12 @@ jobs:
       # run here instead of being skipped.
       - run: pip install "lizard==1.23.0" "vulture==2.16"
       - run: npm install --global jscpd@5.4.1 madge@8.0.0
+      # The tree-sitter venv the plugin installs (code_health/treesitter.py),
+      # so the Kotlin and Swift scanner tests run instead of skipping.
+      - run: |
+          python -m venv "$RUNNER_TEMP/tree-sitter"
+          "$RUNNER_TEMP/tree-sitter/bin/python" -m pip install --require-hashes \
+            --only-binary :all: -r scripts/code_health/ts_requirements.txt
       - run: python -m unittest discover -s tests -t tests
+        env:
+          CODE_HEALTH_TREESITTER_PYTHON: ${{ runner.temp }}/tree-sitter/bin/python
