@@ -386,9 +386,10 @@ Metrics and issue fields vary between SonarQube modes and versions. Query `/api/
 - Budget: the native scanner shares the host with the Docker VM. It may use RAM − Docker VM
   (macOS, Windows; on Linux 4 GB for SonarQube and PostgreSQL instead) − max(4 GB, 15 % of RAM).
   A scanner in Docker gets the VM − 4 GB. Need = heap + 1 GB outside the heap + Node.
-- The scan is not started only when the automatic heap above the 4 GB floor plus 1 GB does not fit:
-  that is the measured failure. The fix is a smaller Docker VM or fewer running apps. A floor heap
-  that does not fit is shrunk to what is left (not below 2 GB); a Node estimate or a manual value
+- The scan is not started only when an automatic heap above 8 GB plus 1 GB does not fit: 8 GB is
+  where hh-android died, so a larger need is measured. The fix is a smaller Docker VM or fewer
+  running apps. An automatic heap up to 8 GB that does not fit is shrunk to what is left (not
+  below 2 GB); a Node estimate or a manual value
   that does not fit gives a note and the scan runs.
 - A manual value wins: `--heap-gb`, `--node-gb`, or `-Xmx` already in `SONAR_SCANNER_JAVA_OPTS`.
   The user's other flags in that variable are kept; only `-Xmx` is set.

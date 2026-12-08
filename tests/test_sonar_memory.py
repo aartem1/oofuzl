@@ -82,6 +82,12 @@ class Override(unittest.TestCase):
         _, doc, _ = run(FakeEnv(env={"SONAR_SCANNER_JAVA_OPTS": "-Dhttp.proxyHost=p"}), SMALL)
         self.assertEqual(doc["env"]["SONAR_SCANNER_JAVA_OPTS"], "-Dhttp.proxyHost=p -Xmx4g")
 
+    def test_xmx_in_bytes_is_read(self):
+        env = FakeEnv(env={"SONAR_SCANNER_JAVA_OPTS": "-Xmx17179869184"})
+        _, doc, _ = run(env, SMALL)
+        self.assertEqual((doc["heap_gb"], doc["env"]["SONAR_SCANNER_JAVA_OPTS"]),
+                         (16, "-Xmx17179869184"))
+
     def test_node_override_does_not_skip_the_heap_check(self):
         code, _, _ = run(FakeEnv(host_gb=32, docker_gb=16), HH_ANDROID, "--node-gb", "4")
         self.assertEqual(code, 1)
@@ -106,6 +112,12 @@ class Budget(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertLessEqual(doc["heap_gb"], 4)
         self.assertGreaterEqual(doc["heap_gb"], 2)
+
+    def test_medium_repository_on_tiny_budget_shrinks_instead_of_stopping(self):
+        langs = {"kotlin": {"files": 2000, "loc": 250000}}
+        for host, vm, plat in ((16, 10, "darwin"), (8, 0, "linux"), (16, 8, "darwin")):
+            code, doc, _ = run(FakeEnv(host_gb=host, docker_gb=vm, platform=plat), langs)
+            self.assertEqual((code, doc["heap_gb"]), (0, 2) if host != 16 or vm != 8 else (0, 3))
 
     def test_same_laptop_without_docker_vm_on_linux_fits(self):
         code, doc, _ = run(FakeEnv(host_gb=32, docker_gb=31, platform="linux"), HH_ANDROID)

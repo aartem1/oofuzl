@@ -52,7 +52,9 @@ RESERVE_FLOOR_GB = 4    # the OS and the person's own apps
 RESERVE_SHARE = 0.15
 GROWTH = 1.5            # next value after an out-of-memory failure
 
-XMX = re.compile(r"-Xmx(\d+)([gGmM])")
+XMX = re.compile(r"-Xmx(\d+)([gGmMkK]?)")
+# hh-android died at this heap: a larger automatic need is measured, not guessed.
+STOP_ABOVE_GB = 8
 NODE_OOM = ("running out of memory", "JavaScript heap out of memory", "Reached heap limit")
 NODE_LIMIT = re.compile(r"heap size limit (\d+) ?MB")
 
@@ -138,7 +140,8 @@ def _java_opts(environ, flag, auto):
 
 
 def _to_gb(size, unit):
-    return int(size) if unit in "gG" else max(1, math.ceil(int(size) / 1024))
+    shift = {"g": 0, "m": 10, "k": 20, "": 30}[unit.lower()]
+    return max(1, math.ceil(int(size) / (1 << shift)))
 
 
 def plan(env, langs, *, scanner="native", heap_gb=None, node_gb=None):
@@ -147,9 +150,9 @@ def plan(env, langs, *, scanner="native", heap_gb=None, node_gb=None):
     notes = []
     auto_heap = auto_heap_gb(langs)
     heap, heap_source, java_opts = _java_opts(env.env, heap_gb, auto_heap)
-    if heap_source == "auto" and auto_heap == HEAP_FLOOR_GB and heap + JVM_OVERHEAD_GB > avail_gb:
-        # A small repository on a small machine: the floor is a margin, not a
-        # measured need. Fit the heap into what is left instead of stopping.
+    if heap_source == "auto" and auto_heap <= STOP_ABOVE_GB and heap + JVM_OVERHEAD_GB > avail_gb:
+        # Up to 8 GB the size is a margin, not a measured need: fit the heap
+        # into what is left instead of stopping (the JVM default ran here before).
         heap = max(2, int(avail_gb - JVM_OVERHEAD_GB))
         java_opts = XMX.sub("-Xmx%dg" % heap, java_opts)
         notes.append("Памяти мало: куча сканера уменьшена до %d ГБ под доступные %.1f ГБ." % (
@@ -169,7 +172,8 @@ def plan(env, langs, *, scanner="native", heap_gb=None, node_gb=None):
     # The scan is stopped only for an automatic heap that cannot fit by
     # itself: that is the measured failure (hh-android died at 8 GB). Node
     # limits are estimates and a manual value is the user's call: notes.
-    doc["stop"] = heap_source == "auto" and heap + JVM_OVERHEAD_GB > avail_gb
+    doc["stop"] = (heap_source == "auto" and heap > STOP_ABOVE_GB
+                   and heap + JVM_OVERHEAD_GB > avail_gb)
     return doc
 
 
@@ -195,8 +199,8 @@ def _fix(doc):
 
 
 def _log_heap(text):
-    m = re.search(r"SONAR_SCANNER_JAVA_OPTS=.*", text)
-    found = XMX.findall(m.group(0)) if m else []
+    lines = re.findall(r"SONAR_SCANNER_JAVA_OPTS=.*", text)
+    found = XMX.findall(lines[-1]) if lines else []
     return _to_gb(*found[-1]) if found else None
 
 

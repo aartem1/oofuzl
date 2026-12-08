@@ -226,7 +226,7 @@ it only adds a note, as does a Node estimate that does not fit.
    not enough. When the scan fails, run the same command with `--explain-log <scanner log>`: on an
    out-of-memory failure it names the setting that ran out and the next value (or that the next
    value no longer fits the machine, or that the cap is reached). Retry once with that value when it
-gives one; otherwise relay the message. Do not guess memory by hand.
+   gives one; otherwise relay the message. Do not guess memory by hand.
 2. Fetch through the Sonar Web API for the **whole analyzed codebase**, not only new-code gate
    conditions: quality gate status (one signal, not the verdict); unresolved issues with
    pagination; **security hotspots when the server provides them**; current measures (size,
