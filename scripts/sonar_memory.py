@@ -123,36 +123,53 @@ def budget(env, scanner):
                                      "docker_counted_gb": _gb(docker), "reserve_gb": _gb(reserve)}
 
 
-def _override_heap(environ, flag):
-    if flag:
-        return flag, "-Xmx%dg" % flag
-    opts = environ.get("SONAR_SCANNER_JAVA_OPTS", "")
+def _java_opts(environ, flag, auto):
+    """(heap GB, its source, SONAR_SCANNER_JAVA_OPTS). The user's other
+    options (truststore, proxy, GC) stay; only -Xmx is set or replaced."""
+    opts = environ.get("SONAR_SCANNER_JAVA_OPTS", "").strip()
     found = XMX.findall(opts)
+    if flag:
+        opts = XMX.sub("", opts).split()
+        return flag, "override", " ".join(opts + ["-Xmx%dg" % flag])
     if found:
         size, unit = found[-1]
-        gb = int(size) if unit in "gG" else max(1, math.ceil(int(size) / 1024))
-        return gb, opts
-    return None, None
+        return _to_gb(size, unit), "override", opts
+    return auto, "auto", " ".join(opts.split() + ["-Xmx%dg" % auto])
+
+
+def _to_gb(size, unit):
+    return int(size) if unit in "gG" else max(1, math.ceil(int(size) / 1024))
 
 
 def plan(env, langs, *, scanner="native", heap_gb=None, node_gb=None):
-    manual_heap, java_opts = _override_heap(env.env, heap_gb)
-    auto_heap = auto_heap_gb(langs)
-    heap = manual_heap or auto_heap
-    if java_opts is None:
-        java_opts = "-Xmx%dg" % heap
-    node_limit, node_use = auto_node_gb(langs)
-    if node_gb:
-        node_limit, node_use = node_gb, node_gb
     available, counted = budget(env, scanner)
+    avail_gb = available / GB
+    notes = []
+    auto_heap = auto_heap_gb(langs)
+    heap, heap_source, java_opts = _java_opts(env.env, heap_gb, auto_heap)
+    if heap_source == "auto" and auto_heap == HEAP_FLOOR_GB and heap + JVM_OVERHEAD_GB > avail_gb:
+        # A small repository on a small machine: the floor is a margin, not a
+        # measured need. Fit the heap into what is left instead of stopping.
+        heap = max(2, int(avail_gb - JVM_OVERHEAD_GB))
+        java_opts = XMX.sub("-Xmx%dg" % heap, java_opts)
+        notes.append("Памяти мало: куча сканера уменьшена до %d ГБ под доступные %.1f ГБ." % (
+            heap, avail_gb))
+    node_limit, node_use = auto_node_gb(langs)
+    node_source = "auto"
+    if node_gb:
+        node_limit, node_use, node_source = node_gb, node_gb, "override"
     need = heap + JVM_OVERHEAD_GB + node_use
-    doc = {"heap_gb": heap, "node_gb": node_limit,
-           "source": "override" if (manual_heap or node_gb) else "auto",
-           "need_gb": need, "budget_gb": _gb(available), "fits": need * GB <= available,
+    doc = {"heap_gb": heap, "heap_source": heap_source, "node_gb": node_limit,
+           "node_source": node_source if node_limit else None,
+           "need_gb": need, "budget_gb": _gb(available), "fits": need <= avail_gb,
            "env": {"SONAR_SCANNER_JAVA_OPTS": java_opts},
            "properties": ({"sonar.javascript.node.maxspace": str(node_limit * 1024)}
                           if node_limit else {}),
-           "counted": counted, "notes": []}
+           "counted": counted, "notes": notes}
+    # The scan is stopped only for an automatic heap that cannot fit by
+    # itself: that is the measured failure (hh-android died at 8 GB). Node
+    # limits are estimates and a manual value is the user's call: notes.
+    doc["stop"] = heap_source == "auto" and heap + JVM_OVERHEAD_GB > avail_gb
     return doc
 
 
@@ -165,37 +182,70 @@ def _why(doc):
 
 
 def _fix(doc):
-    return ("уменьшите память VM Docker (Docker Desktop → Settings → Resources; colima — "
-            "`colima start --memory N`) или закройте тяжёлые приложения и повторите; либо задайте "
-            "память явно: sonar_memory.py --heap-gb N (тогда скан может упасть по памяти)")
+    c = doc["counted"]
+    if "host_gb" in c and c["docker_vm_gb"] is not None and c["docker_counted_gb"] == c["docker_vm_gb"]:
+        free = ("уменьшите память VM Docker (Docker Desktop → Settings → Resources; colima — "
+                "`colima start --memory N`) или закройте тяжёлые приложения и повторите")
+    elif "host_gb" in c:
+        free = "закройте тяжёлые приложения или запустите аудит на машине с большим объёмом памяти"
+    else:
+        free = "увеличьте память VM Docker или запустите сканер на хосте (без --scanner docker)"
+    return free + ("; либо задайте память явно: sonar_memory.py --heap-gb N "
+                   "(тогда скан может упасть по памяти)")
+
+
+def _log_heap(text):
+    m = re.search(r"SONAR_SCANNER_JAVA_OPTS=.*", text)
+    found = XMX.findall(m.group(0)) if m else []
+    return _to_gb(*found[-1]) if found else None
 
 
 def explain_log(doc, text):
     """Which memory ran out and what to set next."""
-    if "OutOfMemoryError" in text and "Metaspace" not in text:
-        found = XMX.findall(text)
-        current = doc["heap_gb"]
-        if found:
-            size, unit = found[-1]
-            current = int(size) if unit in "gG" else max(1, math.ceil(int(size) / 1024))
-        nxt = min(HEAP_CAP_GB, math.ceil(current * GROWTH))
+    if "OutOfMemoryError: Metaspace" in text:
+        return {"cause": "metaspace", "message": "Сканеру не хватило Metaspace, а не кучи: уберите "
+                "или увеличьте -XX:MaxMetaspaceSize в SONAR_SCANNER_JAVA_OPTS."}
+    if "unable to create native thread" in text:
+        return {"cause": "native", "message": "JVM не смогла создать поток: машине не хватило "
+                "памяти или лимита потоков, куча тут ни при чём. Освободите память и повторите."}
+    if "OutOfMemoryError" in text:
+        current = _log_heap(text)
+        res = {"cause": "jvm_heap", "current_gb": current}
+        if current is None:
+            # The scanner logs SONAR_SCANNER_JAVA_OPTS only when it is set:
+            # this scan ran on the JVM default, not on the planned heap.
+            nxt = doc["heap_gb"]
+            what = "Сканеру не хватило кучи JVM: скан шёл с кучей по умолчанию."
+        else:
+            nxt = min(HEAP_CAP_GB, math.ceil(current * GROWTH))
+            what = "Сканеру не хватило кучи JVM (-Xmx%dg)." % current
+        if current is not None and nxt <= current:
+            res.update(next=None, fits=False, message="%s Это потолок плагина (%d ГБ): больше куча "
+                       "не поможет. Сузьте область анализа (sonar.exclusions для сгенерированного и "
+                       "чужого кода) или разбейте проект на части." % (what, HEAP_CAP_GB))
+            return res
         need = nxt + JVM_OVERHEAD_GB + (doc["need_gb"] - doc["heap_gb"] - JVM_OVERHEAD_GB)
-        res = {"cause": "jvm_heap", "current_gb": current,
-               "next": {"SONAR_SCANNER_JAVA_OPTS": "-Xmx%dg" % nxt}}
+        res["next"] = {"SONAR_SCANNER_JAVA_OPTS": "-Xmx%dg" % nxt}
         setting = "SONAR_SCANNER_JAVA_OPTS=-Xmx%dg (или sonar_memory.py --heap-gb %d)" % (nxt, nxt)
-        what = "Сканеру не хватило кучи JVM (-Xmx%dg)." % current
     elif any(s in text for s in NODE_OOM):
         m = NODE_LIMIT.search(text)
         current = round(int(m.group(1)) / 1024) if m else (doc["node_gb"] or NODE_FLOOR_GB)
         nxt = min(NODE_CAP_GB, math.ceil(current * GROWTH))
+        what = "Анализу JS/TS не хватило памяти Node (%d ГБ)." % current
+        res = {"cause": "node_heap", "current_gb": current}
+        if nxt <= current:
+            res.update(next=None, fits=False, message="%s Это потолок плагина (%d ГБ): сузьте "
+                       "область анализа JS/TS (sonar.exclusions для сборок и сгенерированного кода)."
+                       % (what, NODE_CAP_GB))
+            return res
         need = doc["heap_gb"] + JVM_OVERHEAD_GB + nxt
-        res = {"cause": "node_heap", "current_gb": current,
-               "next": {"sonar.javascript.node.maxspace": str(nxt * 1024)}}
+        res["next"] = {"sonar.javascript.node.maxspace": str(nxt * 1024)}
         setting = "-Dsonar.javascript.node.maxspace=%d (или sonar_memory.py --node-gb %d)" % (
             nxt * 1024, nxt)
-        what = "Анализу JS/TS не хватило памяти Node (%d ГБ)." % current
     else:
-        return {"cause": None, "message": "В логе нет признаков нехватки памяти: причина другая."}
+        return {"cause": None, "message": "В логе нет OutOfMemoryError. Если процесс убила система "
+                "(код 137, «Killed»), памяти не хватило всей машине: уменьшите кучу или освободите "
+                "память, а не увеличивайте её."}
     fits = need <= doc["budget_gb"]
     res.update(need_gb=need, budget_gb=doc["budget_gb"], fits=fits)
     if fits:
@@ -222,18 +272,19 @@ def main_with(env, argv):
         with open(args.explain_log, errors="replace") as fh:
             res = explain_log(doc, fh.read())
         return 0, json.dumps(res, ensure_ascii=False, indent=2), res["message"] + "\n"
-    if doc["fits"]:
-        return 0, json.dumps(doc, ensure_ascii=False, indent=2), ""
     reason = ("Памяти не хватит: скану нужно около %d ГБ (куча сканера %d + %d сверх кучи + Node %d), "
               "а доступно %s ГБ (%s)." % (doc["need_gb"], doc["heap_gb"], JVM_OVERHEAD_GB,
                                            doc["need_gb"] - doc["heap_gb"] - JVM_OVERHEAD_GB,
                                            doc["budget_gb"], _why(doc)))
-    if doc["source"] == "override":
-        doc["notes"].append(reason + " Задано явно — скан идёт, но может упасть по памяти.")
-        return 0, json.dumps(doc, ensure_ascii=False, indent=2), doc["notes"][-1] + "\n"
-    doc.update(status="failed", reason=reason, fix=_fix(doc))
-    err = "Скан Sonar не запущен: %s\nИсправить: %s\n" % (reason, doc["fix"])
-    return 1, json.dumps(doc, ensure_ascii=False, indent=2), err
+    if doc["stop"]:
+        doc.update(status="failed", reason=reason, fix=_fix(doc))
+        err = "Скан Sonar не запущен: %s\nИсправить: %s\n" % (reason, doc["fix"])
+        return 1, json.dumps(doc, ensure_ascii=False, indent=2), err
+    if not doc["fits"]:
+        doc["notes"].append(reason + " Скан идёт: куча задана явно или не хватает только оценки "
+                            "для Node, но может упасть по памяти.")
+    doc["status"] = "ready"
+    return 0, json.dumps(doc, ensure_ascii=False, indent=2), "".join(n + "\n" for n in doc["notes"])
 
 
 def main(argv=None):

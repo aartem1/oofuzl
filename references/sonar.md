@@ -385,11 +385,21 @@ Metrics and issue fields vary between SonarQube modes and versions. Query `/api/
   budget; the limit set is at least 4 GB (Node's usual default), at most 16.
 - Budget: the native scanner shares the host with the Docker VM. It may use RAM − Docker VM
   (macOS, Windows; on Linux 4 GB for SonarQube and PostgreSQL instead) − max(4 GB, 15 % of RAM).
-  A scanner in Docker gets the VM − 4 GB. Need = heap + 1 GB outside the heap + Node. When need
-  exceeds the budget the scan is not started; the fix is a smaller Docker VM or fewer running apps.
+  A scanner in Docker gets the VM − 4 GB. Need = heap + 1 GB outside the heap + Node.
+- The scan is not started only when the automatic heap above the 4 GB floor plus 1 GB does not fit:
+  that is the measured failure. The fix is a smaller Docker VM or fewer running apps. A floor heap
+  that does not fit is shrunk to what is left (not below 2 GB); a Node estimate or a manual value
+  that does not fit gives a note and the scan runs.
 - A manual value wins: `--heap-gb`, `--node-gb`, or `-Xmx` already in `SONAR_SCANNER_JAVA_OPTS`.
-- After an out-of-memory failure the next value is ×1.5 of what ran out. If it does not fit, the
-  message says so instead of suggesting a run that would be killed.
+  The user's other flags in that variable are kept; only `-Xmx` is set.
+- `SONAR_SCANNER_JAVA_OPTS` sets the analysis engine's JVM on SonarQube 10.6 and newer (the
+  plugin's own server always is). On an older remote server the engine runs in the bootstrapper JVM,
+  which reads `SONAR_SCANNER_OPTS` instead.
+- After an out-of-memory failure the next value is ×1.5 of what ran out. If it does not fit, or
+  the cap is already reached, the message says so instead of suggesting a run that would fail
+  again. Metaspace and «unable to create native thread» are not heap and are named as such. No
+  `OutOfMemoryError` in the log while the process was killed (137) means the whole machine ran out:
+  less memory, not more.
 
 ## Triage for a stalled or silently failing run
 

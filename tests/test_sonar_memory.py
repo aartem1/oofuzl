@@ -65,14 +65,26 @@ class Sizing(unittest.TestCase):
 class Override(unittest.TestCase):
     def test_flag_wins_over_automatic_size(self):
         code, doc, _ = run(FakeEnv(), HH_ANDROID, "--heap-gb", "12", "--node-gb", "6")
-        self.assertEqual((code, doc["heap_gb"], doc["node_gb"], doc["source"]),
-                         (0, 12, 6, "override"))
+        self.assertEqual((code, doc["heap_gb"], doc["node_gb"], doc["heap_source"],
+                          doc["node_source"]), (0, 12, 6, "override", "override"))
 
     def test_scanner_java_opts_from_environment_wins(self):
-        env = FakeEnv(env={"SONAR_SCANNER_JAVA_OPTS": "-XX:+UseG1GC -Xmx20g"})
+        env = FakeEnv(env={"SONAR_SCANNER_JAVA_OPTS": "-XX:+UseG1GC -Xmx20480m"})
         code, doc, _ = run(env, SMALL)
-        self.assertEqual((code, doc["heap_gb"], doc["source"]), (0, 20, "override"))
-        self.assertEqual(doc["env"]["SONAR_SCANNER_JAVA_OPTS"], "-XX:+UseG1GC -Xmx20g")
+        self.assertEqual((code, doc["heap_gb"], doc["heap_source"]), (0, 20, "override"))
+        self.assertEqual(doc["env"]["SONAR_SCANNER_JAVA_OPTS"], "-XX:+UseG1GC -Xmx20480m")
+
+    def test_other_scanner_options_survive(self):
+        env = FakeEnv(env={"SONAR_SCANNER_JAVA_OPTS": "-Djavax.net.ssl.trustStore=/x.jks -Xmx8g"})
+        _, doc, _ = run(env, SMALL, "--heap-gb", "12")
+        self.assertEqual(doc["env"]["SONAR_SCANNER_JAVA_OPTS"],
+                         "-Djavax.net.ssl.trustStore=/x.jks -Xmx12g")
+        _, doc, _ = run(FakeEnv(env={"SONAR_SCANNER_JAVA_OPTS": "-Dhttp.proxyHost=p"}), SMALL)
+        self.assertEqual(doc["env"]["SONAR_SCANNER_JAVA_OPTS"], "-Dhttp.proxyHost=p -Xmx4g")
+
+    def test_node_override_does_not_skip_the_heap_check(self):
+        code, _, _ = run(FakeEnv(host_gb=32, docker_gb=16), HH_ANDROID, "--node-gb", "4")
+        self.assertEqual(code, 1)
 
     def test_override_above_budget_warns_but_runs(self):
         code, doc, _ = run(FakeEnv(host_gb=16, docker_gb=8), SMALL, "--heap-gb", "12")
@@ -88,6 +100,12 @@ class Budget(unittest.TestCase):
         self.assertEqual((code, doc["status"], doc["fits"]), (1, "failed", False))
         self.assertIn("Памяти не хватит", err)
         self.assertIn("Docker", doc["fix"])
+
+    def test_small_repository_on_small_machine_still_runs(self):
+        code, doc, _ = run(FakeEnv(host_gb=16, docker_gb=8), SMALL)
+        self.assertEqual(code, 0)
+        self.assertLessEqual(doc["heap_gb"], 4)
+        self.assertGreaterEqual(doc["heap_gb"], 2)
 
     def test_same_laptop_without_docker_vm_on_linux_fits(self):
         code, doc, _ = run(FakeEnv(host_gb=32, docker_gb=31, platform="linux"), HH_ANDROID)
@@ -125,10 +143,16 @@ class ExplainLog(unittest.TestCase):
         self.assertEqual(doc["next"], {"sonar.javascript.node.maxspace": "6144"})
 
     def test_next_value_above_budget_says_so(self):
-        log = "SONAR_SCANNER_JAVA_OPTS=-Xmx16g\njava.lang.OutOfMemoryError: Java heap space\n"
+        log = "INFO  SONAR_SCANNER_JAVA_OPTS=-Xmx16g\njava.lang.OutOfMemoryError: Java heap space\n"
         doc = json.loads(self.explain(log, env=FakeEnv(host_gb=32, docker_gb=4))[1])
         self.assertFalse(doc["fits"])
         self.assertIn("не помещается", doc["message"])
+
+    def test_heap_at_the_cap_does_not_suggest_the_same_value(self):
+        log = "INFO  SONAR_SCANNER_JAVA_OPTS=-Xmx30g\njava.lang.OutOfMemoryError: Java heap space\n"
+        doc = json.loads(self.explain(log, env=FakeEnv(host_gb=128, docker_gb=8))[1])
+        self.assertIsNone(doc["next"])
+        self.assertIn("потолок", doc["message"])
 
 
 if __name__ == "__main__":

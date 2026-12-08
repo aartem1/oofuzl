@@ -215,16 +215,18 @@ It sizes the scanner heap from the lines in `summary.by_language` (Kotlin and Ja
 hh-android, 1.43M lines of Kotlin, gets the 16 GB that passed after 8 GB ran out) and, when there
 is JS/TS, the Node limit, then checks heap + Node against what the scanner may use: RAM minus the
 Docker VM (macOS, Windows) and a reserve. Add `--scanner docker` when the scanner runs in a
-container. Exit 0: run the scanner with every pair of `env` in its environment and every pair of
-`properties` as `-D<key>=<value>`; report `heap_gb`, `node_gb` and `notes`. Exit 1: the scan would
-not fit — relay the «Скан Sonar не запущен: …» and «Исправить: …» lines and stop the audit as in
-step 2. A value the user gave (`--heap-gb`, `--node-gb`, `-Xmx` in `SONAR_SCANNER_JAVA_OPTS`) wins;
-above the budget it only adds a note.
+container. Exit 0: run the scanner with every pair of `env` in its environment (it keeps the user's
+other `SONAR_SCANNER_JAVA_OPTS` flags) and every pair of `properties` as `-D<key>=<value>`; report
+`heap_gb`, `node_gb` and every line of `notes`. Exit 1: the automatic heap cannot fit — relay the
+«Скан Sonar не запущен: …» and «Исправить: …» lines and stop the audit as in step 2. A value the
+user gave (`--heap-gb`, `--node-gb`, `-Xmx` in `SONAR_SCANNER_JAVA_OPTS`) wins; above the budget
+it only adds a note, as does a Node estimate that does not fit.
 
 1. Run analysis and wait for the Compute Engine task to finish successfully; scanner exit alone is
    not enough. When the scan fails, run the same command with `--explain-log <scanner log>`: on an
    out-of-memory failure it names the setting that ran out and the next value (or that the next
-   value no longer fits the machine). Retry once with that value; do not guess memory by hand.
+   value no longer fits the machine, or that the cap is reached). Retry once with that value when it
+gives one; otherwise relay the message. Do not guess memory by hand.
 2. Fetch through the Sonar Web API for the **whole analyzed codebase**, not only new-code gate
    conditions: quality gate status (one signal, not the verdict); unresolved issues with
    pagination; **security hotspots when the server provides them**; current measures (size,

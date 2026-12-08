@@ -172,8 +172,9 @@ Repeat for each item in queue order until the queue is exhausted or the cycle st
      the project's last analysis is `rating_before`.
    - After the gate passes: analyse the working tree into the same `<project-key>` with the
      audit's settings and quality profile (`<plugin-root>/references/sonar.md`, step 4 of the
-     audit), with the memory `scripts/sonar_memory.py` gives (step 6 of the audit; it needs a
-     `measure.py` document of the tree), wait for the CE task, run `sonar_ratings.py` again — `rating_after`. Another project
+     audit), with the memory `scripts/sonar_memory.py` gives (step 6 of the audit; for `--measure`
+     write `{"summary": queue.baseline_summary}` to a temporary file — it has `by_language`, no
+     new `measure.py` run is needed; exit 1 — mark the item `failed`, end the cycle), wait for the CE task, run `sonar_ratings.py` again — `rating_after`. Another project
      key would be analysed with another profile and could change the letter by itself; the next
      audit re-analyses `HEAD` anyway.
    Record `rating_before`/`rating_after` on the queue item and report them. A letter that did not
