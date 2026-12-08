@@ -205,8 +205,26 @@ guessing.
 
 ## 6. Run and collect Sonar
 
+Size the scan's memory first — never leave it to the JVM default or pick it by hand:
+
+```bash
+python3 <plugin-root>/scripts/sonar_memory.py --measure <tmp>/measure.json > <tmp>/memory.json
+```
+
+It sizes the scanner heap from the lines in `summary.by_language` (Kotlin and Java weigh most;
+hh-android, 1.43M lines of Kotlin, gets the 16 GB that passed after 8 GB ran out) and, when there
+is JS/TS, the Node limit, then checks heap + Node against what the scanner may use: RAM minus the
+Docker VM (macOS, Windows) and a reserve. Add `--scanner docker` when the scanner runs in a
+container. Exit 0: run the scanner with every pair of `env` in its environment and every pair of
+`properties` as `-D<key>=<value>`; report `heap_gb`, `node_gb` and `notes`. Exit 1: the scan would
+not fit — relay the «Скан Sonar не запущен: …» and «Исправить: …» lines and stop the audit as in
+step 2. A value the user gave (`--heap-gb`, `--node-gb`, `-Xmx` in `SONAR_SCANNER_JAVA_OPTS`) wins;
+above the budget it only adds a note.
+
 1. Run analysis and wait for the Compute Engine task to finish successfully; scanner exit alone is
-   not enough.
+   not enough. When the scan fails, run the same command with `--explain-log <scanner log>`: on an
+   out-of-memory failure it names the setting that ran out and the next value (or that the next
+   value no longer fits the machine). Retry once with that value; do not guess memory by hand.
 2. Fetch through the Sonar Web API for the **whole analyzed codebase**, not only new-code gate
    conditions: quality gate status (one signal, not the verdict); unresolved issues with
    pagination; **security hotspots when the server provides them**; current measures (size,

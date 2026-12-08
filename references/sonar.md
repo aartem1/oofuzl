@@ -372,6 +372,25 @@ Retrieve at minimum:
 
 Metrics and issue fields vary between SonarQube modes and versions. Query `/api/metrics` or the installed API docs rather than assuming one hard-coded metric set.
 
+## Scan memory
+
+`scripts/sonar_memory.py` sizes it before the scan; `--explain-log` reads a failed log.
+
+- Scanner heap (`SONAR_SCANNER_JAVA_OPTS=-Xmx…`): 2 GB + 9.5 GB per million lines of Kotlin and
+  Java + 2 GB per million lines of other languages, rounded up, 4–30 GB. The Kotlin sensor builds a
+  whole-project analysis session and is the hungriest: hh-android (1.43M lines of Kotlin, 34 811
+  indexed files) died in it with `OutOfMemoryError: Java heap space` at 8 GB and passed at 16 GB
+  in 20 minutes. Above ~31 GB the JVM loses compressed pointers, so the cap is 30.
+- Node (`sonar.javascript.node.maxspace`, MB), only with JS/TS: 1 GB + 8 GB per million lines for the
+  budget; the limit set is at least 4 GB (Node's usual default), at most 16.
+- Budget: the native scanner shares the host with the Docker VM. It may use RAM − Docker VM
+  (macOS, Windows; on Linux 4 GB for SonarQube and PostgreSQL instead) − max(4 GB, 15 % of RAM).
+  A scanner in Docker gets the VM − 4 GB. Need = heap + 1 GB outside the heap + Node. When need
+  exceeds the budget the scan is not started; the fix is a smaller Docker VM or fewer running apps.
+- A manual value wins: `--heap-gb`, `--node-gb`, or `-Xmx` already in `SONAR_SCANNER_JAVA_OPTS`.
+- After an out-of-memory failure the next value is ×1.5 of what ran out. If it does not fit, the
+  message says so instead of suggesting a run that would be killed.
+
 ## Triage for a stalled or silently failing run
 
 Diagnose from the process's own behaviour before changing anything. Sample it:
