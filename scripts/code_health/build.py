@@ -444,6 +444,8 @@ def resolve_tuist(pinned, install_missing=False):
     folder, PATH, or a download with `install_missing` -- because a newer
     tuist writes project files Periphery cannot read. Otherwise the tuist on
     PATH, with a note why it may fail; `binary` None when there is none."""
+    if pinned and not _lint._RELEASE_VERSION.match(pinned):
+        pinned = None
     if pinned:
         local = _lint.tools_dir() / ("tuist-%s" % pinned) / "tuist"
         if local.is_file() and _tuist_version_of(str(local)) == pinned:
@@ -536,9 +538,10 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missi
         if raised:
             settings = ["%s=%s" % item for item in sorted(raised.items())]
             doc["build_settings"] = raised
-            doc["note"] = ("the installed Xcode rejects deployment targets below its range "
-                           "(an older Xcode the repository pins allows them); the scan was "
-                           "rerun with " + " ".join(settings))
+            doc["note"] = "; ".join(x for x in (
+                "the installed Xcode rejects deployment targets below its range as errors; "
+                "the scan was rerun with " + " ".join(settings),
+                _xcode_mismatch(repo_root)) if x)
             code = _run_to(argv + settings, clone, env, XCODE_TIMEOUT, out, log, run)
     issues, unreadable = None, None
     if code is not None:
@@ -574,7 +577,7 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missi
     return doc, issues
 
 
-_TOO_LOW = re.compile(r"deployment target '(\w+_DEPLOYMENT_TARGET)' is set to [\d.]+, but the "
+_TOO_LOW = re.compile(r"error: [^'\n]*deployment target '(\w+_DEPLOYMENT_TARGET)' is set to [\d.]+, but the "
                       r"range of supported deployment target versions is (\d+(?:\.\d+)*) to")
 
 
@@ -588,7 +591,9 @@ def deployment_overrides(log_text, clone):
     Xcode 26.2 and its packages declare iOS 13). A setting on the xcodebuild
     command line applies to every target, so the value is the highest that
     any generated project already uses, at least the Xcode floor: the app's
-    own 16.0 is never lowered."""
+    own 16.0 is never lowered. Third-party checkouts (Carthage, SwiftPM) are
+    sources, not what the build uses, and their example projects are skipped.
+    Only errors count: Xcode 16 and older print the same words as a warning."""
     floors = {}
     for setting, floor in _TOO_LOW.findall(log_text):
         if setting not in floors or _version_key(floor) > _version_key(floors[setting]):
@@ -598,6 +603,9 @@ def deployment_overrides(log_text, clone):
     used = re.compile(r"\b(%s) = \"?(\d+(?:\.\d+)*)\"?;" % "|".join(sorted(floors)))
     raised = dict(floors)
     for project in Path(clone).rglob("project.pbxproj"):
+        parts = project.relative_to(clone).parts
+        if "checkouts" in parts or "Checkouts" in parts:
+            continue
         try:
             text = project.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -638,10 +646,20 @@ def _xcode_mismatch(repo_root):
     lines = (proc.stdout or "").split("\n") if proc is not None else []
     found = re.match(r"Xcode (\S+)", lines[0].strip()) if lines else None
     installed = found.group(1) if found else None
-    if installed == pinned:
+    if installed and _same_version(installed, pinned):
         return None
     return "installed Xcode %s, the repository pins %s (.xcode-version)" % (
         installed or "unknown", pinned)
+
+
+def _same_version(a, b):
+    """26.2 and 26.2.0 are one version."""
+    def trimmed(text):
+        parts = text.split(".")
+        while len(parts) > 1 and parts[-1] == "0":
+            parts.pop()
+        return parts
+    return trimmed(a) == trimmed(b)
 
 
 def _read_log(path):

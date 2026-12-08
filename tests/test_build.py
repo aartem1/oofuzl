@@ -461,6 +461,25 @@ class DeploymentTargetTests(unittest.TestCase):
                          {"IPHONEOS_DEPLOYMENT_TARGET": "16.0",
                           "MACOSX_DEPLOYMENT_TARGET": "12.0"})
 
+    def test_a_warning_raises_nothing(self):
+        # Xcode 16 and older print the same words as a warning; the scan
+        # failed for another reason, and a 3-hour rerun would fail the same.
+        log = ("Pods.xcodeproj: warning: The iOS Simulator deployment target "
+               "'IPHONEOS_DEPLOYMENT_TARGET' is set to 11.0, but the range of supported "
+               "deployment target versions is 12.0 to 18.2.99. (in target 'Pod')\n"
+               "A.swift:1:1: error: cannot find 'foo' in scope\n")
+        self.assertEqual(B.deployment_overrides(log, self.clone), {})
+
+    def test_third_party_checkouts_do_not_set_the_value(self):
+        example = self.clone / "Carthage" / "Checkouts" / "Lib" / "Example.xcodeproj"
+        example.mkdir(parents=True)
+        (example / "project.pbxproj").write_text("IPHONEOS_DEPLOYMENT_TARGET = 18.0;\n")
+        spm = self.clone / "Tuist" / ".build" / "checkouts" / "Pkg" / "Demo.xcodeproj"
+        spm.mkdir(parents=True)
+        (spm / "project.pbxproj").write_text("IPHONEOS_DEPLOYMENT_TARGET = 18.0;\n")
+        self.assertEqual(B.deployment_overrides(_TOO_LOW, self.clone)
+                         ["IPHONEOS_DEPLOYMENT_TARGET"], "16.0")
+
     def test_other_failures_raise_nothing(self):
         self.assertEqual(B.deployment_overrides("error: no such module 'Foo'\n", self.clone), {})
 
@@ -517,6 +536,22 @@ class ScanFailureReasonTests(unittest.TestCase):
         self.assertEqual(doc["reason"].count("Expected type"), 1)
 
 
+class XcodeMismatchTests(unittest.TestCase):
+    def mismatch(self, pinned, reported):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        (tmp / ".xcode-version").write_text(pinned + "\n")
+        run = lambda argv, timeout=None, cwd=None: subprocess.CompletedProcess(  # noqa: E731
+            argv, 0, "Xcode %s\nBuild version 1\n" % reported, "")
+        with unittest.mock.patch.object(B._externals, "_run", run):
+            return B._xcode_mismatch(tmp)
+
+    def test_trailing_zero_is_the_same_version(self):
+        self.assertIsNone(self.mismatch("26.2.0", "26.2"))
+        self.assertIsNone(self.mismatch("26.2", "26.2.0"))
+        self.assertIn("pins 26.2", self.mismatch("26.2", "27.2"))
+
+
 def _fake_tuist(folder, version):
     """A `tuist` script that reports `version`, like `tuist version` does."""
     folder.mkdir(parents=True, exist_ok=True)
@@ -544,6 +579,13 @@ class TuistTests(unittest.TestCase):
         pinned = _fake_tuist(self.tools / "tuist-4.49.1", "4.49.1")
         binary, installed, note = B.resolve_tuist("4.49.1")
         self.assertEqual((binary, installed, note), (str(pinned), "4.49.1", None))
+
+    def test_a_pinned_value_that_is_not_a_version_never_becomes_a_path(self):
+        _fake_tuist(self.tools / "tuist-4.49.1", "4.49.1")
+        outside = _fake_tuist(self.tmp / "repo", "4.49.1/../../../../repo")
+        binary, _, _ = B.resolve_tuist("4.49.1/../../../../repo")
+        self.assertNotEqual(binary, str(outside))
+        self.assertEqual(binary, str(self.path_tuist))
 
     def test_mismatch_without_install_missing_names_the_flag(self):
         binary, installed, note = B.resolve_tuist("4.49.1")

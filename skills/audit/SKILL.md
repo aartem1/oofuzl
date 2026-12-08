@@ -406,7 +406,8 @@ back to the old budget, that just drops one of those silently.
    `violations` and the top rules of `by_rule`, or its `reason` when it did not run; `not_run`
    verbatim (without `--build`: Android Lint and Periphery need a build; with it, a failed build is
    the linter's own `reason`); for Android Lint also `baseline_filtered` and `unknown_issue_ids`,
-   which are Lint's notes about its run, not issues; and `suppressions` next to the violations, because
+   which are Lint's notes about its run, not issues; for Periphery its `note` verbatim when present
+   (the build ran with raised deployment targets, `build_settings`); and `suppressions` next to the violations, because
    "0 violations" beside 165 `function_body_length` disables describes the disables, not the code:
    `files_with_inline`, the top rules of `inline`, and each baseline's `entries`. detekt is always
    `partial` (no type resolution, plugin rule sets not run) — say which rule sets were skipped.
