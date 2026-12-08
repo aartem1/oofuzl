@@ -421,11 +421,171 @@ class RunPeripheryTests(unittest.TestCase):
         self.assertEqual(issues[0]["file"], "A.swift")
         self.assertEqual(issues[0]["line"], 3)
 
+    def test_verbose_log_lines_before_the_json_are_skipped(self):
+        out = ('[version] 3.2.0\n[xcode:workspace] Loading HH.xcworkspace\n[\n  {"kind": "class", '
+               '"name": "Old", "hints": ["unused"], "location": "%s/B.swift:7:1"}\n]\n' % self.tmp)
+        doc, issues = self.scan(out, 0)
+        self.assertTrue(doc["ran"])
+        self.assertEqual([(i["file"], i["line"]) for i in issues], [("B.swift", 7)])
+
     def test_failure_without_json_is_a_reason(self):
         doc, issues = self.scan("", 1)
         self.assertFalse(doc["ran"])
         self.assertIn("exit 1", doc["reason"])
         self.assertEqual(issues, [])
+
+
+_TOO_LOW = (
+    "Pods.xcodeproj: error: The iOS Simulator deployment target 'IPHONEOS_DEPLOYMENT_TARGET' is "
+    "set to 13.0, but the range of supported deployment target versions is 15.0 to 27.2.x. "
+    "(in target 'AppMetrica' from project 'AppMetrica')\n"
+    "swift-syntax.xcodeproj: error: The macOS deployment target 'MACOSX_DEPLOYMENT_TARGET' is set "
+    "to 10.15, but the range of supported deployment target versions is 12.0 to 27.2.x. "
+    "(in target 'SwiftCompilerPlugin' from project 'swift-syntax')\n"
+    "** TEST BUILD FAILED **\n")
+
+
+class DeploymentTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.clone = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.clone), True)
+        project = self.clone / "Apps" / "App.xcodeproj"
+        project.mkdir(parents=True)
+        (project / "project.pbxproj").write_text(
+            "IPHONEOS_DEPLOYMENT_TARGET = 16.0;\nIPHONEOS_DEPLOYMENT_TARGET = 13.0;\n")
+
+    def test_raises_to_the_highest_target_the_projects_use(self):
+        # A build setting on the command line applies to every target: the
+        # floor of the installed Xcode alone (15.0) would lower the app's 16.0.
+        self.assertEqual(B.deployment_overrides(_TOO_LOW, self.clone),
+                         {"IPHONEOS_DEPLOYMENT_TARGET": "16.0",
+                          "MACOSX_DEPLOYMENT_TARGET": "12.0"})
+
+    def test_other_failures_raise_nothing(self):
+        self.assertEqual(B.deployment_overrides("error: no such module 'Foo'\n", self.clone), {})
+
+    def test_scan_retries_once_with_raised_targets(self):
+        calls = []
+
+        def run(argv, cwd, env, timeout, out):
+            calls.append(argv)
+            if len(calls) == 1:
+                Path(out).with_name("periphery.log").write_text(_TOO_LOW)
+                # `verbose: true` (ios-apps) logs to stdout before any JSON.
+                Path(out).write_text("[version] 3.2.0\n[shell] xcodebuild -version\n")
+                return 1
+            Path(out).write_text("[]")
+            return 0
+        with unittest.mock.patch.object(B, "periphery_argv",
+                                        lambda version, install_missing=False:
+                                        (["periphery"], None)):
+            doc, issues = B.run_periphery(self.clone, self.clone, [], self.clone, runner=run)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][-2:], ["IPHONEOS_DEPLOYMENT_TARGET=16.0",
+                                         "MACOSX_DEPLOYMENT_TARGET=12.0"])
+        self.assertTrue(doc["ran"])
+        self.assertEqual(doc["build_settings"], {"IPHONEOS_DEPLOYMENT_TARGET": "16.0",
+                                                 "MACOSX_DEPLOYMENT_TARGET": "12.0"})
+        self.assertIn("deployment target", doc["note"])
+
+
+class ScanFailureReasonTests(unittest.TestCase):
+    def test_reason_names_the_compile_error_and_the_pinned_xcode(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        (tmp / ".xcode-version").write_text("26.2\n")
+        error = ("%s/Tuist/.build/checkouts/Levitan/Sources/Hosting.swift:26:57: error: "
+                 "Expected type (in target 'Levitan' from project 'Levitan')" % tmp)
+
+        def run(argv, cwd, env, timeout, out):
+            Path(out).with_name("periphery.log").write_text(
+                error + "\n" + error + "\n" + "x" * 5000 + "\n** TEST BUILD FAILED **\n")
+            Path(out).write_text("[version] 3.2.0\n")
+            return 1
+
+        def xcode(argv, timeout=None, cwd=None):
+            return subprocess.CompletedProcess(argv, 0, "Xcode 27.2\nBuild version 27B52\n", "")
+        with unittest.mock.patch.object(B, "periphery_argv",
+                                        lambda version, install_missing=False:
+                                        (["periphery"], None)), \
+                unittest.mock.patch.object(B._externals, "_run", xcode):
+            doc, _ = B.run_periphery(tmp, tmp, [], tmp, runner=run)
+        self.assertFalse(doc["ran"])
+        self.assertIn("Tuist/.build/checkouts/Levitan/Sources/Hosting.swift:26:57: error: "
+                      "Expected type", doc["reason"])
+        self.assertIn("Xcode 27.2, the repository pins 26.2 (.xcode-version)", doc["reason"])
+        self.assertEqual(doc["reason"].count("Expected type"), 1)
+
+
+def _fake_tuist(folder, version):
+    """A `tuist` script that reports `version`, like `tuist version` does."""
+    folder.mkdir(parents=True, exist_ok=True)
+    binary = folder / "tuist"
+    binary.write_text("#!/bin/sh\necho %s\n" % version)
+    binary.chmod(0o755)
+    return binary
+
+
+class TuistTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        patcher = unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.tmp / "data")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tools = self.tmp / "data" / "code-health" / "tools"
+        self.path_tuist = _fake_tuist(self.tmp / "bin", "4.212.0")
+        which = lambda name: str(self.path_tuist) if name == "tuist" else None  # noqa: E731
+        patcher = unittest.mock.patch.object(B.shutil, "which", which)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_pinned_tuist_in_the_tools_folder_wins_over_path(self):
+        pinned = _fake_tuist(self.tools / "tuist-4.49.1", "4.49.1")
+        binary, installed, note = B.resolve_tuist("4.49.1")
+        self.assertEqual((binary, installed, note), (str(pinned), "4.49.1", None))
+
+    def test_mismatch_without_install_missing_names_the_flag(self):
+        binary, installed, note = B.resolve_tuist("4.49.1")
+        self.assertEqual((binary, installed), (str(self.path_tuist), "4.212.0"))
+        self.assertIn("--install-missing", note)
+
+    def release(self, published):
+        """Patch the network: tuist.zip holds a script reporting 4.49.1, and
+        SHASUMS256.txt lists `published` in the release's `./tuist.zip` format."""
+        stage = self.tmp / "zip"
+        _fake_tuist(stage, "4.49.1")
+        archive = self.tmp / "tuist.zip"
+        subprocess.run(["zip", "-q", "-r", str(archive), "tuist"], cwd=str(stage), check=True)
+        digest = __import__("hashlib").sha256(archive.read_bytes()).hexdigest()
+        sums = "%s ./tuist.zip\n" % (published or digest)
+        fetched = []
+
+        def download(url, destination, timeout=None):
+            fetched.append(url)
+            if url.endswith("/SHASUMS256.txt"):
+                Path(destination).write_text(sums)
+            else:
+                shutil.copyfile(str(archive), destination)
+        return unittest.mock.patch.object(B._lint, "_download", download), fetched
+
+    def test_install_missing_downloads_the_pinned_tuist_checked_by_shasums(self):
+        patch, fetched = self.release(None)
+        with patch:
+            binary, installed, note = B.resolve_tuist("4.49.1", install_missing=True)
+        self.assertEqual(binary, str(self.tools / "tuist-4.49.1" / "tuist"))
+        self.assertEqual(installed, "4.49.1")
+        self.assertIsNone(note)
+        self.assertEqual(fetched[0], "https://github.com/tuist/tuist/releases/download/"
+                                     "4.49.1/SHASUMS256.txt")
+
+    def test_checksum_mismatch_installs_nothing(self):
+        patch, _ = self.release("0" * 64)
+        with patch:
+            binary, installed, note = B.resolve_tuist("4.49.1", install_missing=True)
+        self.assertEqual(binary, str(self.path_tuist))
+        self.assertIn("checksum mismatch", note)
+        self.assertFalse((self.tools / "tuist-4.49.1").exists())
 
 
 import unittest.mock  # noqa: E402

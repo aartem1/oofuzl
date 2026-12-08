@@ -17,6 +17,7 @@ Nothing here prints or copies credentials: the build reads whatever the
 repository and the machine already configure (gradle.properties, keychains).
 """
 
+import hashlib
 import json
 import os
 import re
@@ -380,11 +381,105 @@ def _tuist_project(tracked):
                          "Tuist/Config.swift"})
 
 
+_TUIST_RELEASE = "https://github.com/tuist/tuist/releases/download/%s/%s"
+
+
+def _tuist_version_of(binary):
+    proc = _externals._run([binary, "version"], timeout=120)
+    lines = (proc.stdout or "").strip().splitlines() if proc is not None else []
+    return lines[-1].strip() if lines else None
+
+
+def _install_tuist(version):
+    """`(binary, None)` or `(None, reason)`: tuist.zip of release `version`,
+    checked against the release's SHASUMS256.txt (the GitHub asset digest
+    is missing on older releases such as 4.49.1). `unzip` keeps the
+    framework's symlinks, which zipfile would flatten."""
+    if not _lint._RELEASE_VERSION.match(version):
+        return None, "cannot download tuist %r: not a release version" % version
+    root = _lint.tools_dir()
+    target = root / ("tuist-%s" % version)
+    root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(dir=str(root), prefix=".tuist-part-"))
+    try:
+        sums = work / "SHASUMS256.txt"
+        _lint._download(_TUIST_RELEASE % (version, "SHASUMS256.txt"), str(sums))
+        expected = None
+        for line in sums.read_text(encoding="ascii", errors="replace").splitlines():
+            words = line.split()
+            if len(words) == 2 and words[1].lstrip("*").lstrip("./") == "tuist.zip":
+                expected = words[0].lower()
+        if not expected:
+            return None, "tuist %s publishes no sha256 for tuist.zip" % version
+        archive = work / "tuist.zip"
+        _lint._download(_TUIST_RELEASE % (version, "tuist.zip"), str(archive))
+        digest = hashlib.sha256()
+        with open(str(archive), "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            return None, ("could not download tuist %s: checksum mismatch: sha256 %s, "
+                          "published %s" % (version, digest.hexdigest()[:12], expected[:12]))
+        stage = work / "stage"
+        stage.mkdir()
+        proc = _externals._run(["unzip", "-q", str(archive), "-d", str(stage)], timeout=600)
+        if proc is None or proc.returncode != 0:
+            return None, "could not unpack tuist %s" % version
+        if _tuist_version_of(str(stage / "tuist")) != version:
+            return None, "downloaded tuist does not report version %s" % version
+        if target.exists():
+            shutil.rmtree(str(target), ignore_errors=True)
+        os.replace(str(stage), str(target))
+        return str(target / "tuist"), None
+    except Exception as exc:
+        return None, "could not download tuist %s: %s" % (
+            version, " ".join(str(exc).split())[:160])
+    finally:
+        shutil.rmtree(str(work), ignore_errors=True)
+
+
+def resolve_tuist(pinned, install_missing=False):
+    """`(binary, version, note)`: the tuist that generates the project.
+    The version the repository pins (.tuist-version) first -- from the tools
+    folder, PATH, or a download with `install_missing` -- because a newer
+    tuist writes project files Periphery cannot read. Otherwise the tuist on
+    PATH, with a note why it may fail; `binary` None when there is none."""
+    if pinned:
+        local = _lint.tools_dir() / ("tuist-%s" % pinned) / "tuist"
+        if local.is_file() and _tuist_version_of(str(local)) == pinned:
+            return str(local), pinned, None
+    on_path = shutil.which("tuist")
+    found = _tuist_version_of(on_path) if on_path else None
+    if not pinned or found == pinned:
+        return on_path, found, None
+    if install_missing:
+        binary, reason = _install_tuist(pinned)
+        if binary:
+            return binary, pinned, None
+        note = reason
+    else:
+        note = "--install-missing downloads tuist %s (.tuist-version)" % pinned
+    return on_path, found, note
+
+
+def _json_result(text):
+    """The JSON array on Periphery's stdout. `verbose: true` in .periphery.yml
+    puts log lines such as `[version] 3.2.0` before it, so the array is the
+    first line-start `[` that decodes to a list running to the end."""
+    decoder = json.JSONDecoder()
+    for found in re.finditer(r"(?m)^\s*\[", text):
+        try:
+            data, end = decoder.raw_decode(text, found.end() - 1)
+        except ValueError:
+            continue
+        if isinstance(data, list) and not text[end:].strip():
+            return data
+    raise ValueError("no Periphery JSON array on stdout")
+
+
 def parse_periphery(text, clone):
     """Issues from `periphery scan --format json`."""
-    data = json.loads(text)
-    if not isinstance(data, list):
-        raise ValueError("Periphery JSON is not an array")
+    data = _json_result(text)
     issues = []
     for item in data:
         location = item.get("location") or ""
@@ -414,16 +509,16 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missi
     run = runner or _run_logged
     env = dict(os.environ)
     if _tuist_project(tracked):
-        if not shutil.which("tuist"):
-            doc["reason"] = "the project is generated by Tuist and `tuist` is not on PATH"
-            return doc, []
         pinned = _lint._read(repo_root, ".tuist-version").strip() or None
-        proc = _externals._run(["tuist", "version"], timeout=120)
-        installed = (proc.stdout or "").strip().splitlines()[-1:] if proc is not None else []
-        installed = installed[0] if installed else None
-        doc["tuist"] = {"installed": installed, "pinned": pinned}
-        for name, argv in (("tuist install", ["tuist", "install"]),
-                           ("tuist generate", ["tuist", "generate", "--no-open"])):
+        tuist, installed, note = resolve_tuist(pinned, install_missing)
+        if tuist is None:
+            doc["reason"] = "; ".join(x for x in (
+                "the project is generated by Tuist and `tuist` is not on PATH", note) if x)
+            return doc, []
+        doc["tuist"] = {"installed": installed, "pinned": pinned, "binary": tuist,
+                        "note": note}
+        for name, argv in (("tuist install", [tuist, "install"]),
+                           ("tuist generate", [tuist, "generate", "--no-open"])):
             log = Path(log_dir) / ("%s.log" % name.replace(" ", "-"))
             code = run(argv, clone, env, PREP_TIMEOUT, log)
             if code != 0:
@@ -436,6 +531,15 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missi
     argv = prefix + ["scan", "--format", "json", "--quiet", "--",
                      "-destination", "generic/platform=iOS Simulator"]
     code = _run_to(argv, clone, env, XCODE_TIMEOUT, out, log, run)
+    if code not in (0, None) and not _json_array(out):
+        raised = deployment_overrides(_read_log(log), clone)
+        if raised:
+            settings = ["%s=%s" % item for item in sorted(raised.items())]
+            doc["build_settings"] = raised
+            doc["note"] = ("the installed Xcode rejects deployment targets below its range "
+                           "(an older Xcode the repository pins allows them); the scan was "
+                           "rerun with " + " ".join(settings))
+            code = _run_to(argv + settings, clone, env, XCODE_TIMEOUT, out, log, run)
     issues, unreadable = None, None
     if code is not None:
         # `strict: true` in .periphery.yml exits 1 when it finds unused code,
@@ -446,7 +550,12 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missi
         except (ValueError, OSError) as exc:
             unreadable = exc
     if issues is None and code != 0:
-        doc["reason"] = "periphery scan failed (exit %s): %s" % (code, _tail(log))
+        errors = _compile_errors(_read_log(log), clone)
+        doc["reason"] = "periphery scan failed (exit %s): %s" % (
+            code, "; ".join(errors) if errors else _tail(log))
+        xcode = _xcode_mismatch(repo_root)
+        if xcode:
+            doc["reason"] += "; " + xcode
         tuist = doc.get("tuist") or {}
         if tuist.get("pinned") and tuist.get("installed") != tuist.get("pinned"):
             # ios-apps: tuist 4.212.0 writes a `tool.host-build` product type
@@ -454,6 +563,8 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missi
             # pins tuist 4.49.1.
             doc["reason"] += ("; the project was generated by tuist %s, the repository pins %s "
                               "(.tuist-version)" % (tuist.get("installed"), tuist["pinned"]))
+            if tuist.get("note"):
+                doc["reason"] += "; " + tuist["note"]
         return doc, []
     if issues is None:
         doc["reason"] = "Periphery output unreadable: %s" % _lint._head(str(unreadable), 160)
@@ -461,6 +572,91 @@ def run_periphery(repo_root, clone, tracked, log_dir, runner=None, install_missi
     doc.update({"ran": True, "violations": len(issues), "by_rule": _lint._by_rule(issues),
                 "exit_code": code, "reason": None})
     return doc, issues
+
+
+_TOO_LOW = re.compile(r"deployment target '(\w+_DEPLOYMENT_TARGET)' is set to [\d.]+, but the "
+                      r"range of supported deployment target versions is (\d+(?:\.\d+)*) to")
+
+
+def _version_key(text):
+    return tuple(int(part) for part in text.split("."))
+
+
+def deployment_overrides(log_text, clone):
+    """`{setting: version}` that lifts the deployment targets the installed
+    Xcode rejects as too low (Xcode 27 makes this an error; ios-apps pins
+    Xcode 26.2 and its packages declare iOS 13). A setting on the xcodebuild
+    command line applies to every target, so the value is the highest that
+    any generated project already uses, at least the Xcode floor: the app's
+    own 16.0 is never lowered."""
+    floors = {}
+    for setting, floor in _TOO_LOW.findall(log_text):
+        if setting not in floors or _version_key(floor) > _version_key(floors[setting]):
+            floors[setting] = floor
+    if not floors:
+        return {}
+    used = re.compile(r"\b(%s) = \"?(\d+(?:\.\d+)*)\"?;" % "|".join(sorted(floors)))
+    raised = dict(floors)
+    for project in Path(clone).rglob("project.pbxproj"):
+        try:
+            text = project.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for setting, version in used.findall(text):
+            if _version_key(version) > _version_key(raised[setting]):
+                raised[setting] = version
+    return raised
+
+
+def _compile_errors(log_text, clone, limit=2):
+    """The first compiler errors of a failed build, paths relative to the
+    clone: the log's tail holds only xcodebuild's summary."""
+    errors = []
+    prefix = str(clone).rstrip("/") + "/"
+    for line in log_text.splitlines():
+        if ": error: " not in line or _TOO_LOW.search(line):
+            continue
+        line = line.strip()
+        at = line.find(prefix)
+        if at >= 0:
+            line = line[at + len(prefix):]
+        line = _lint._head(line, 200)
+        if line in errors:
+            continue
+        errors.append(line)
+        if len(errors) == limit:
+            break
+    return errors
+
+
+def _xcode_mismatch(repo_root):
+    """"installed Xcode X, the repository pins Y (.xcode-version)" or None."""
+    pinned = _lint._read(repo_root, ".xcode-version").strip()
+    if not pinned:
+        return None
+    proc = _externals._run(["xcodebuild", "-version"], timeout=60)
+    lines = (proc.stdout or "").split("\n") if proc is not None else []
+    found = re.match(r"Xcode (\S+)", lines[0].strip()) if lines else None
+    installed = found.group(1) if found else None
+    if installed == pinned:
+        return None
+    return "installed Xcode %s, the repository pins %s (.xcode-version)" % (
+        installed or "unknown", pinned)
+
+
+def _read_log(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _json_array(path):
+    try:
+        _json_result(Path(path).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _run_to(argv, cwd, env, timeout, out_path, log_path, runner):
