@@ -50,7 +50,7 @@ class SecurityLayerTests(unittest.TestCase):
         self.assertEqual(secrets[0]["evidence"]["masked"], [SECRET[:4] + "***"])
         self.assertEqual(secrets[0]["evidence"]["lines"], [2])
         self.assertEqual(secrets[0]["evidence"]["context"],
-                         ['export INFLUXDB_TOKEN="%s***"' % SECRET[:4]])
+                         ['INFLUXDB_TOKEN="%s***"' % SECRET[:4]])
 
     def test_a_match_without_boundaries_is_masked_whole(self):
         """gitleaks prints `Match: "REDACTED"` when the whole match is the
@@ -61,6 +61,21 @@ class SecurityLayerTests(unittest.TestCase):
         line = "abcdefgh  # a trailing comment makes the line long"
         self.assertIsNone(S._secret_in_line(line, "REDACTED"))
         self.assertEqual(S.masked_hit(line, "REDACTED"), ("***", None))
+
+    def test_context_shows_no_other_value_of_the_line(self):
+        """The context once was the whole line with only this hit masked: a
+        second secret on the line, or the real value after a repeated key,
+        went into the report in full (review of 0.11.0)."""
+        load_package()
+        from code_health import security as S
+        other = "ghp_" + "B" * 32
+        line = 'a="AKIA%s", b="%s"' % ("A" * 16, other)
+        masked, context = S.masked_hit(line, 'a="REDACTED"')
+        self.assertEqual(masked, "AKIA***")
+        self.assertNotIn(other, context)
+        line = 'password = "x" ; password = "hunter2hunter2abc"'
+        self.assertNotIn("hunter2hunter2abc",
+                         str(S.masked_hit(line, 'password = "REDACTED"')))
 
     def test_missing_scanners_leave_the_run_valid_and_say_how_to_install_them(self):
         env = dict(os.environ, PATH="/nonexistent",

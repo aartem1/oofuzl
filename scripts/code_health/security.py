@@ -104,9 +104,10 @@ def _secret_in_line(line, redacted_match):
         # `Match: "REDACTED"` -- the whole match is the secret and nothing
         # around it says where it starts in the line.
         return None
-    start = line.find(before)
-    if start < 0:
+    if line.count(before) != 1:
+        # Absent, or repeated: which occurrence holds the value is unknown.
         return None
+    start = line.find(before)
     start += len(before)
     end = line.find(after, start) if after else len(line)
     if end <= start:
@@ -115,14 +116,15 @@ def _secret_in_line(line, redacted_match):
 
 
 def masked_hit(line, redacted_match):
-    """`(mask, context)`: the mask of the redacted value and the line with the
-    value replaced by that mask. `("***", None)` when the value's edges are
-    unknown: then the line is not shown at all."""
+    """`(mask, context)`: the mask of the redacted value and gitleaks' own
+    redacted match with that mask in place of `REDACTED` -- only the text
+    gitleaks printed around the value, never the rest of the line, which can
+    hold other secrets. `("***", None)` when the value's edges are unknown."""
     value = _secret_in_line(line, redacted_match)
     if not value:
         return "***", None
     masked = mask(value)
-    return masked, _head(line.replace(value, masked), 200)
+    return masked, _head(redacted_match.replace("REDACTED", masked, 1), 200)
 
 
 def _line_of(repo_root, rel, number, cache):
@@ -375,8 +377,7 @@ def measure_security(repo_root, inventory, tracked=None, files=None):
     the document's `tools` block. `files` (measure.py `--files`) narrows the
     plist check and the reported hits; the scanners still read the repository."""
     tracked = set(_discovery.tracked_files(repo_root) if tracked is None else tracked)
-    if files is not None:
-        tracked &= set(files)
+    scope = tracked if files is None else tracked & set(files)
     languages = _discovery.languages_of(inventory.source)
     tools = {"gitleaks": probe("gitleaks")}
     needs_sast = any(languages.get(lang) for lang in SAST_LANGUAGES)
@@ -386,12 +387,13 @@ def measure_security(repo_root, inventory, tracked=None, files=None):
     secrets_doc, secrets, reasons = scan_secrets(repo_root, tools["gitleaks"], tracked)
     sast_doc, sast, sast_reasons = scan_sast(repo_root, tools.get("semgrep") or {}, languages)
     reasons += sast_reasons
-    plist_issues = scan_plists(repo_root, tracked) if "swift" in languages \
+    plist_issues = scan_plists(repo_root, scope) if "swift" in languages \
         or "objective-c" in languages else []
 
     source = set(inventory.source)
     if files is not None:
-        sast = [i for i in sast if i["file"] in tracked]
+        sast = [i for i in sast if i["file"] in scope]
+        secrets = [i for i in secrets if i["file"] in scope]
     issues = sast + plist_issues
     for issue in sast:
         issue["in_source"] = issue["file"] in source

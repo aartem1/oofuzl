@@ -323,7 +323,7 @@ remediation is the team's, by hand.
 
 - A `security_issue` is triaged by reading the code around it, like any other finding.
 - A `secret` is triaged **only from the finding**: `subject.file`, `subject.rule`,
-  `evidence.masked` and `evidence.context` (the line with the value already masked). Never open the
+  `evidence.masked` and `evidence.context` (gitleaks' match with the value already masked). Never open the
   file at that line, `grep` for the key or `git show` the commit: the value would land in the
   conversation before any rule against quoting it applies. When the masked context does not decide
   it, report it as «проверить вручную».

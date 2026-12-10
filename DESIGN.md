@@ -542,7 +542,7 @@ The `security` layer runs what works locally on such a repository:
 - **Secrets** — `gitleaks dir` over the working tree (hits outside tracked files are only counted
   as `untracked`) and `gitleaks git` over the history, both `--redact`. History hits of the
   catch-all `generic-api-key` rule are counted, not findings. A working-tree hit carries the mask and
-  the line with the value masked (`evidence.context`); when gitleaks gives no text around the value
+  gitleaks' own match with the value masked (`evidence.context`, never the rest of the line); when gitleaks gives no text around the value
   (`Match: "REDACTED"`) the mask is `***` and no line is shown. Security findings are reported by
   `audit`, not entered into the debt ledger: `fix` cannot prove a rotated key.
 
