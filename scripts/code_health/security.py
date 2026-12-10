@@ -38,7 +38,9 @@ from . import discovery as _discovery
 RUN_TIMEOUT = 1800
 SEMGREP_PACKS = ("p/mobsfscan",)
 SEMGREP_SWIFT_PACKS = ("r/swift",)
-SAST_LANGUAGES = ("swift", "kotlin", "java", "objective-c")
+SAST_LANGUAGES = ("swift", "kotlin", "java")
+# Neither pack has Objective-C rules: such files are named as not covered.
+SAST_UNCOVERED = ("objective-c",)
 MASK_MIN_LENGTH = 12
 # gitleaks' catch-all rule: one per quoted high-entropy value under a
 # key-like name. In history it produced 566 of 644 hits on ios-apps, mostly
@@ -73,7 +75,11 @@ def probe(name):
     binary = shutil.which(name)
     if not binary:
         return _state(False, reason="%s не установлен; поставить: %s" % (name, INSTALL[name]))
-    proc = _run([binary, "version" if name == "gitleaks" else "--version"], timeout=60)
+    if name == "semgrep":
+        with _semgrep_home() as env:
+            proc = _run([binary, "--version"], timeout=60, env=env)
+    else:
+        proc = _run([binary, "version"], timeout=60)
     if proc is None or proc.returncode != 0:
         return _state(False, reason="%s не запускается; переставить: %s"
                       % (name, INSTALL[name]), binary=binary)
@@ -94,7 +100,9 @@ def _secret_in_line(line, redacted_match):
     the match around `REDACTED` are kept as gitleaks printed them, so they
     locate the value. None when the line does not hold them."""
     before, sep, after = (redacted_match or "").partition("REDACTED")
-    if not sep:
+    if not sep or not before.strip():
+        # `Match: "REDACTED"` -- the whole match is the secret and nothing
+        # around it says where it starts in the line.
         return None
     start = line.find(before)
     if start < 0:
@@ -104,6 +112,17 @@ def _secret_in_line(line, redacted_match):
     if end <= start:
         return None
     return line[start:end]
+
+
+def masked_hit(line, redacted_match):
+    """`(mask, context)`: the mask of the redacted value and the line with the
+    value replaced by that mask. `("***", None)` when the value's edges are
+    unknown: then the line is not shown at all."""
+    value = _secret_in_line(line, redacted_match)
+    if not value:
+        return "***", None
+    masked = mask(value)
+    return masked, _head(line.replace(value, masked), 200)
 
 
 def _line_of(repo_root, rel, number, cache):
@@ -131,8 +150,9 @@ def _gitleaks(state, mode, repo_root):
         if proc is None:
             return None, "gitleaks %s не отработал за %d с" % (mode, RUN_TIMEOUT)
         if proc.returncode != 0:
-            return None, "gitleaks %s завершился с кодом %d: %s" % (
-                mode, proc.returncode, _head(proc.stderr, 200))
+            # Only the exit code: stderr can quote a config or a commit.
+            return None, ("gitleaks %s завершился с кодом %d (запустить вручную, чтобы "
+                          "увидеть)" % (mode, proc.returncode))
         try:
             with open(report, encoding="utf-8") as fh:
                 rows = json.load(fh)
@@ -174,9 +194,10 @@ def scan_secrets(repo_root, state, tracked, with_history=True):
                 untracked += 1
                 continue
             number = int(row.get("StartLine") or 0)
-            value = _secret_in_line(_line_of(repo_root, rel, number, cache), row.get("Match"))
+            masked, context = masked_hit(_line_of(repo_root, rel, number, cache),
+                                         row.get("Match"))
             issues.append({"tool": "gitleaks", "rule": str(row.get("RuleID")), "file": rel,
-                           "line": number, "masked": mask(value),
+                           "line": number, "masked": masked, "context": context,
                            "entropy": round(float(row.get("Entropy") or 0), 2)})
         doc.update({"findings": len(issues), "untracked": untracked})
     if with_history and (Path(repo_root) / ".git").exists():
@@ -211,21 +232,44 @@ def _history(repo_root, state, reasons):
 
 # -------------------------------------------------------------------- semgrep
 
-def _semgrep_env():
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SEMGREP_APP")}
-    env["SEMGREP_SEND_METRICS"] = "off"
-    env["SEMGREP_ENABLE_VERSION_CHECK"] = "0"
-    return env
+class _semgrep_home:
+    """An environment in which semgrep cannot be logged in and keeps no log.
+
+    Dropping only `SEMGREP_APP*` was not enough (Codex review, 0.11.0): the
+    token saved by `semgrep login` in `~/.semgrep/settings.yml` still
+    authenticated rule downloads and the version check, `SEMGREP_URL` could
+    point them elsewhere, and `SEMGREP_LOG_JSON_FILE` received full source
+    lines. Every `SEMGREP_*` variable is dropped, and settings and logs go to a
+    temp directory removed afterwards."""
+
+    def __enter__(self):
+        self.tmp = tempfile.mkdtemp(prefix="code-health-semgrep-home-")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SEMGREP_")}
+        env.update({
+            "SEMGREP_SETTINGS_FILE": os.path.join(self.tmp, "settings.yml"),
+            "SEMGREP_LOG_FILE": os.path.join(self.tmp, "semgrep.log"),
+            "SEMGREP_VERSION_CACHE_PATH": os.path.join(self.tmp, "version"),
+            "SEMGREP_SEND_METRICS": "off",
+            "SEMGREP_ENABLE_VERSION_CHECK": "0",
+        })
+        return env
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        return False
 
 
 def scan_sast(repo_root, state, languages):
     """`(doc, issues, reasons)` for semgrep over the repository. Skipped, not
     failed, when the repository has no mobile language."""
     present = [lang for lang in SAST_LANGUAGES if languages.get(lang)]
+    uncovered = ["%s (%d)" % (lang, languages[lang]) for lang in SAST_UNCOVERED
+                 if languages.get(lang)]
     doc = {"ran": False, "version": state.get("version")}
     if not present:
-        doc["reason"] = "нет исходников Swift, Kotlin, Java, Objective-C"
-        return doc, [], []
+        doc["reason"] = "нет исходников Swift, Kotlin, Java"
+        reasons = ["SAST не покрывает: %s" % ", ".join(uncovered)] if uncovered else []
+        return doc, [], reasons
     if not state.get("available"):
         return doc, [], [state["reason"]]
     packs = list(SEMGREP_PACKS) + (list(SEMGREP_SWIFT_PACKS) if "swift" in present else [])
@@ -236,15 +280,20 @@ def scan_sast(repo_root, state, languages):
                 "--json", "--quiet", "-o", out]
         for pack in packs:
             argv += ["--config", pack]
-        proc = _run(argv + ["."], cwd=str(repo_root), env=_semgrep_env())
+        with _semgrep_home() as env:
+            proc = _run(argv + ["."], cwd=str(repo_root), env=env)
         if proc is None:
             return doc, [], ["semgrep не отработал за %d с" % RUN_TIMEOUT]
+        # Only the exit code: stderr can quote the code or a config.
+        if proc.returncode != 0:
+            return doc, [], ["semgrep завершился с кодом %d (нет сети для наборов правил "
+                             "или ошибка конфига; запустить вручную, чтобы увидеть)"
+                             % proc.returncode]
         try:
             with open(out, encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError):
-            return doc, [], ["semgrep завершился с кодом %d без отчёта: %s"
-                             % (proc.returncode, _head(proc.stderr, 200))]
+            return doc, [], ["semgrep не записал отчёт"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     issues = []
@@ -261,10 +310,13 @@ def scan_sast(repo_root, state, languages):
     doc.update({"ran": True, "packs": packs, "languages": present, "findings": len(issues),
                 "files_scanned": len((data.get("paths") or {}).get("scanned") or []),
                 "parse_errors": len(errors)})
-    reasons = []
+    reasons = ["SAST не покрывает: %s" % ", ".join(uncovered)] if uncovered else []
+    if not doc["files_scanned"]:
+        doc["ran"] = False
+        reasons.append("semgrep не просканировал ни одного файла")
     if errors:
-        reasons.append("semgrep разобрал не всё: %d ошибок разбора, правила в этих местах "
-                       "не сработали" % len(errors))
+        reasons.append("semgrep разобрал не всё: %d ошибок (чаще частичный разбор Swift), "
+                       "правила в этих местах не сработали" % len(errors))
     return doc, issues, reasons
 
 
@@ -289,8 +341,13 @@ def scan_plists(repo_root, tracked):
         ats = data.get("NSAppTransportSecurity") if isinstance(data, dict) else None
         if not isinstance(ats, dict):
             continue
-        keys = [k for k in ("NSAllowsArbitraryLoads", "NSAllowsArbitraryLoadsInWebContent",
-                            "NSAllowsArbitraryLoadsForMedia") if _truthy(ats.get(k))]
+        # iOS 10+ ignores NSAllowsArbitraryLoads when any scoped key is
+        # present, whatever its value: then only the scoped keys count.
+        scoped = ("NSAllowsArbitraryLoadsInWebContent", "NSAllowsArbitraryLoadsForMedia",
+                  "NSAllowsLocalNetworking")
+        candidates = scoped[:2] if any(k in ats for k in scoped) \
+            else ("NSAllowsArbitraryLoads",)
+        keys = [k for k in candidates if _truthy(ats.get(k))]
         if keys:
             issues.append({"tool": "code-health", "rule": "ios.ats-disabled", "file": rel,
                            "line": _key_line(repo_root, rel, keys[0]), "severity": "warning",
@@ -313,10 +370,13 @@ def _key_line(repo_root, rel, key):
 
 # --------------------------------------------------------------------- layer
 
-def measure_security(repo_root, inventory, tracked=None):
+def measure_security(repo_root, inventory, tracked=None, files=None):
     """`(layer, tools)`. `tools` holds the states of semgrep and gitleaks for
-    the document's `tools` block."""
+    the document's `tools` block. `files` (measure.py `--files`) narrows the
+    plist check and the reported hits; the scanners still read the repository."""
     tracked = set(_discovery.tracked_files(repo_root) if tracked is None else tracked)
+    if files is not None:
+        tracked &= set(files)
     languages = _discovery.languages_of(inventory.source)
     tools = {"gitleaks": probe("gitleaks")}
     needs_sast = any(languages.get(lang) for lang in SAST_LANGUAGES)
@@ -330,6 +390,8 @@ def measure_security(repo_root, inventory, tracked=None):
         or "objective-c" in languages else []
 
     source = set(inventory.source)
+    if files is not None:
+        sast = [i for i in sast if i["file"] in tracked]
     issues = sast + plist_issues
     for issue in sast:
         issue["in_source"] = issue["file"] in source

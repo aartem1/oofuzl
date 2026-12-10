@@ -148,7 +148,8 @@ def build_document(args):
         tools.update(lint_tools)
         all_findings.extend(F.lint_findings(layers["lint"]))
     if "security" in wanted:
-        layers["security"], security_tools = SEC.measure_security(repo_root, inventory)
+        layers["security"], security_tools = SEC.measure_security(
+            repo_root, inventory, files=args.files)
         tools.update(security_tools)
         all_findings.extend(F.security_findings(layers["security"]))
 

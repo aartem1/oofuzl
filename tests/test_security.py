@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import PLUGIN_ROOT
+from helpers import PLUGIN_ROOT, load_package
 
 MEASURE = PLUGIN_ROOT / "scripts" / "measure.py"
 
@@ -49,6 +49,18 @@ class SecurityLayerTests(unittest.TestCase):
         self.assertEqual([f["subject"]["file"] for f in secrets], ["install.sh"])
         self.assertEqual(secrets[0]["evidence"]["masked"], [SECRET[:4] + "***"])
         self.assertEqual(secrets[0]["evidence"]["lines"], [2])
+        self.assertEqual(secrets[0]["evidence"]["context"],
+                         ['export INFLUXDB_TOKEN="%s***"' % SECRET[:4]])
+
+    def test_a_match_without_boundaries_is_masked_whole(self):
+        """gitleaks prints `Match: "REDACTED"` when the whole match is the
+        secret; the value's edges in the line are then unknown, and taking the
+        whole line showed a short secret in full (Codex review, 0.11.0)."""
+        load_package()
+        from code_health import security as S
+        line = "abcdefgh  # a trailing comment makes the line long"
+        self.assertIsNone(S._secret_in_line(line, "REDACTED"))
+        self.assertEqual(S.masked_hit(line, "REDACTED"), ("***", None))
 
     def test_missing_scanners_leave_the_run_valid_and_say_how_to_install_them(self):
         env = dict(os.environ, PATH="/nonexistent",

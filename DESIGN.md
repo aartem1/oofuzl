@@ -527,16 +527,24 @@ Sonar Community does not analyze Swift, and its secret rules know only well-know
 ios-apps it reported nothing where a manual pass found a VK ID client secret and an InfluxDB token.
 The `security` layer runs what works locally on such a repository:
 
-- **SAST** — semgrep over the repository when it has Swift, Objective-C, Kotlin or Java: the
-  registry pack `p/mobsfscan` (MobSF's own rules, the same ones the `mobsfscan` CLI runs) and, for
-  Swift, `r/swift`. `--metrics=off`, `SEMGREP_APP*` removed from the environment, never `semgrep
-  login`: only the rule packs come from the network. `p/swift` is not used: without login it holds 2
+- **SAST** — semgrep over the repository when it has Swift, Kotlin or Java: the registry pack
+  `p/mobsfscan` (MobSF's own rules, the same ones the `mobsfscan` CLI runs) and, for Swift,
+  `r/swift`. Objective-C is named as not covered: neither pack has rules for it. `--metrics=off`;
+  every `SEMGREP_*` variable is dropped and settings, log and version cache point into a temp
+  directory, so a saved `semgrep login` token, `SEMGREP_URL` or `SEMGREP_LOG_JSON_FILE` play no part:
+  only the rule packs come from the network. A failed run or zero scanned files is reported as such,
+  by exit code only — scanner stderr is never copied into the report. `p/swift` is not used: without login it holds 2
   rules. The `mobsfscan` CLI is not used either: same rules, an extra install.
-- **ATS** — every tracked `Info.plist` (outside test targets) with `NSAllowsArbitraryLoads`
-  (also `…InWebContent`, `…ForMedia`) is a `security_issue` of rule `ios.ats-disabled`.
+- **ATS** — every tracked `Info.plist` (outside test targets) whose effective exception is open is
+  a `security_issue` of rule `ios.ats-disabled`: `NSAllowsArbitraryLoads`, or, when a scoped key
+  (`…InWebContent`, `…ForMedia`, `NSAllowsLocalNetworking`) is present and iOS 10+ ignores the
+  global one, the scoped keys that are true.
 - **Secrets** — `gitleaks dir` over the working tree (hits outside tracked files are only counted
   as `untracked`) and `gitleaks git` over the history, both `--redact`. History hits of the
-  catch-all `generic-api-key` rule are counted, not findings.
+  catch-all `generic-api-key` rule are counted, not findings. A working-tree hit carries the mask and
+  the line with the value masked (`evidence.context`); when gitleaks gives no text around the value
+  (`Match: "REDACTED"`) the mask is `***` and no line is shown. Security findings are reported by
+  `audit`, not entered into the debt ledger: `fix` cannot prove a rotated key.
 
 Findings: `security_issue` per (tool, rule, file) in source, `secret` per (rule, file),
 `secret_in_history` per (rule, file) with the first commit and whether the file still exists. A

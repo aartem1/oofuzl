@@ -369,7 +369,9 @@ def security_findings(layer):
             "subject": {"file": file, "tool": "gitleaks", "rule": rule},
             "metric": "secret", "value": len(rows), "threshold": None,
             "evidence": {"lines": [r["line"] for r in rows][:10],
-                         "masked": [r["masked"] for r in rows][:10], "rule": rule},
+                         "masked": [r["masked"] for r in rows][:10],
+                         "context": [r["context"] for r in rows if r.get("context")][:10],
+                         "rule": rule},
         })
     history = (layer.get("secrets") or {}).get("history") or {}
     for leak in history.get("leaks") or []:

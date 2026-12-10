@@ -294,7 +294,7 @@ for priority and grouping judgment, plus this mapping (DESIGN §8):
 | Sonar reliability/security issues | rule + subsystem | "3 blocker null-deref issues in the payment module" |
 | `comment_noise` | subsystem/directory | "31 files carrying commented-out code under `legacy/`" — capped at `P2` |
 | `lint_issue` | rule + module (below) | "detekt `LongMethod` in 14 files of `features/vacancy`" |
-| `security_issue`, `secret`, `secret_in_history` | **triaged first**, then rule + module (below) | "ATS off in 5 app Info.plists", "InfluxDB token in `Tools/BuildMetrics/install.sh`" |
+| `security_issue`, `secret`, `secret_in_history` | **never a ledger group**: triaged and reported in the Security (local) row (below) | "ATS off in 5 app Info.plists", "InfluxDB token in `Tools/BuildMetrics/install.sh`" |
 | `hotspot`, `edit_fanout`, `symbol_collision` | **never their own group** | they re-rank the groups above and appear as evidence inside that group's `why` |
 
 A `comment_noise` finding's `evidence.zero_coherence` lists comments that share
@@ -314,14 +314,21 @@ the same function also carries a `function_too_long`/`function_too_complex` find
 group, not two.
 
 A `security_issue`, `secret` or `secret_in_history` is a **lead, not a verdict**: SAST and gitleaks
-rules match shapes, so most hits are public SDK keys, storage key names or test fixtures. Before it
-enters the ledger, read the code around each one and decide: real (the value grants access or the
-pattern is reachable in a release build), public by design (analytics SDK key, OAuth client id of a
-native app), or false positive. Only real ones become groups; say how many were dropped and why in
-**Worth noting**. A secret is always reported as file:line, rule and the `masked` value from the
-finding — never open the file to quote the value, in the report, the ledger or a commit message. A
-`secret_in_history` whose file is gone still works until the key is rotated: the group's remediation
-is rotation, not a commit.
+rules match shapes, so most hits are public SDK keys, storage key names or test fixtures. Triage each
+one as real (the value grants access, or the pattern is reachable in a release build), public by
+design (analytics SDK key, OAuth client id of a native app) or false positive, and report the real
+ones in the Security (local) row with file:line, rule and why. They are **not ledger groups**: `fix`
+re-measures with lint-free layers and cannot prove a rotated key or a changed server setting, so the
+remediation is the team's, by hand.
+
+- A `security_issue` is triaged by reading the code around it, like any other finding.
+- A `secret` is triaged **only from the finding**: `subject.file`, `subject.rule`,
+  `evidence.masked` and `evidence.context` (the line with the value already masked). Never open the
+  file at that line, `grep` for the key or `git show` the commit: the value would land in the
+  conversation before any rule against quoting it applies. When the masked context does not decide
+  it, report it as «проверить вручную».
+- A `secret_in_history` has no context: triage by rule, file, date and `file_exists`. A key from a
+  deleted file still works until it is rotated, so the remediation is rotation, not a commit.
 
 **Subsystem** in a multi-module repository is the build module, not the top directory: the
 nearest directory with `build.gradle(.kts)` on Android, with `Package.swift` or `Project.swift`
