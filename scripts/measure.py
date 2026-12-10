@@ -25,6 +25,7 @@ from code_health import findings as F        # noqa: E402
 from code_health import lint as LINT         # noqa: E402
 from code_health import mobile as MOB        # noqa: E402
 from code_health import pyast as PA          # noqa: E402
+from code_health import security as SEC      # noqa: E402
 from code_health import sizes as S           # noqa: E402
 from code_health import treesitter as TS     # noqa: E402
 
@@ -146,6 +147,10 @@ def build_document(args):
             install_missing=args.install_missing or args.update_tools, build=args.build)
         tools.update(lint_tools)
         all_findings.extend(F.lint_findings(layers["lint"]))
+    if "security" in wanted:
+        layers["security"], security_tools = SEC.measure_security(repo_root, inventory)
+        tools.update(security_tools)
+        all_findings.extend(F.security_findings(layers["security"]))
 
     return {
         "schema": 1,

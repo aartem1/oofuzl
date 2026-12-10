@@ -12,7 +12,8 @@ from . import mobile as _mobile
 # three numbers a rule check produces together, always used together.
 Measurement = namedtuple("Measurement", "metric value threshold")
 
-LAYER_NAMES = ("size", "dup", "imports", "dead", "churn", "derived", "comments", "lint")
+LAYER_NAMES = ("size", "dup", "imports", "dead", "churn", "derived", "comments", "lint",
+               "security")
 # `derived` reads `imports_layer["symbols"]` for symbol collisions, so
 # `imports` is a real dependency and not declaring it made
 # `measure.py --layers derived` yield no collisions at all -- which is
@@ -41,6 +42,9 @@ LAYER_TOOLS = {
     # ones the repository configured (`code_health/lint.py`); the document's
     # `tools` block gets their states from there.
     "lint": (),
+    # `security` probes semgrep and gitleaks itself (`code_health/security.py`)
+    # and never installs them: both come from Homebrew, a system change.
+    "security": (),
 }
 
 
@@ -325,6 +329,58 @@ def lint_findings(layer):
             "metric": "lint_issue", "value": len(rows), "threshold": None,
             "evidence": {"lines": lines[:10], "message": rows[0].get("message"),
                          "tool": tool, "rule": rule},
+        })
+    out.sort(key=lambda f: f["id"])
+    return out
+
+
+def security_findings(layer):
+    """`security_issue` per (tool, rule, file) from SAST and the plist check,
+    for source files; `secret` per (rule, file) in the working tree;
+    `secret_in_history` per (rule, file) for strong-rule hits in git history.
+
+    Evidence carries masked values only (`code_health/security.py`): the
+    report and ledger are built from these findings and get pasted around."""
+    out = []
+    groups = {}
+    for issue in layer.get("issues") or []:
+        if issue.get("in_source"):
+            groups.setdefault((issue["tool"], issue["rule"], issue["file"]), []).append(issue)
+    for (tool, rule, file), rows in groups.items():
+        lines = sorted(r["line"] for r in rows if r.get("line") is not None)
+        out.append({
+            "id": "security_issue:%s:%s:%s" % (tool, rule, file),
+            "kind": "security_issue", "layer": "L2",
+            "level": "hard" if any(r.get("severity") == "error" for r in rows) else "warn",
+            "subject": {"file": file, "tool": tool, "rule": rule},
+            "metric": "security_issue", "value": len(rows), "threshold": None,
+            "evidence": {"lines": lines[:10], "message": rows[0].get("message"),
+                         "cwe": rows[0].get("cwe"), "tool": tool, "rule": rule},
+        })
+    secrets = {}
+    for hit in layer.get("secret_hits") or []:
+        secrets.setdefault((hit["rule"], hit["file"]), []).append(hit)
+    for (rule, file), rows in secrets.items():
+        rows.sort(key=lambda r: r["line"])
+        out.append({
+            "id": "secret:%s:%s" % (rule, file),
+            "kind": "secret", "layer": "L2",
+            "level": "warn" if rule == "generic-api-key" else "hard",
+            "subject": {"file": file, "tool": "gitleaks", "rule": rule},
+            "metric": "secret", "value": len(rows), "threshold": None,
+            "evidence": {"lines": [r["line"] for r in rows][:10],
+                         "masked": [r["masked"] for r in rows][:10], "rule": rule},
+        })
+    history = (layer.get("secrets") or {}).get("history") or {}
+    for leak in history.get("leaks") or []:
+        out.append({
+            "id": "secret_in_history:%s:%s" % (leak["rule"], leak["file"]),
+            "kind": "secret_in_history", "layer": "L2", "level": "warn",
+            "subject": {"file": leak["file"], "tool": "gitleaks", "rule": leak["rule"]},
+            "metric": "secret_in_history", "value": 1, "threshold": None,
+            "evidence": {"commit": leak["commit"], "date": leak["date"],
+                         "line": leak["line"], "file_exists": leak["file_exists"],
+                         "rule": leak["rule"]},
         })
     out.sort(key=lambda f: f["id"])
     return out

@@ -69,6 +69,7 @@ Codex reads the same repository through [`.agents/plugins/marketplace.json`](.ag
 | L2 local | `lizard`, `jscpd`, `madge`, `vulture`, `tree-sitter` (Kotlin and Swift), `git`, a Python AST pass, `tokenize` and a brace-comment scanner, direct file reads | size, token cost, cyclomatic complexity, parameters, nesting, exact and near-duplicate clones, import cycles, dead code, comment noise, churn | all three — **the only layer `guard` uses** |
 | L2 platform linters | SwiftLint, detekt — the version and config the repository pins | the repository's own linter issues, inline suppressions, baselines | `audit` only |
 | L2 build linters (`--build`, opt-in) | Android Lint, Periphery — run in a temporary clone of `HEAD` | the repository's own Android Lint issues after its baseline, Periphery's unused declarations | `audit` only, minutes to an hour |
+| L2 security | semgrep (`p/mobsfscan`, `r/swift`; `--metrics=off`, no login), gitleaks (`--redact`, working tree and history), an own Info.plist check | SAST issues for Swift, Objective-C, Kotlin and Java; secrets with masked values; App Transport Security turned off | `audit` only |
 | L3 derived | this plugin's own code over L2 | churn × complexity hotspots, symbol-name collisions, edit fan-out | `audit` only |
 
 **L1 is required for `audit`.** Reliability, security, coverage, maintainability rating and
@@ -112,6 +113,7 @@ per-run flag.
 | `lizard` | size, complexity, parameters — the one hard requirement | installed automatically (`uv tool install` → `pipx` → a plugin-owned venv) |
 | `git` | churn, and every churn-derived metric | already present on essentially every target repository |
 | Docker | SonarQube, which `audit` requires | `audit` stops with an install hint; on macOS a stopped Docker Desktop is started automatically |
+| `semgrep`, `gitleaks` | the `security` layer | never installed by the plugin: the layer reports `not_measured` with `brew install semgrep` / `brew install gitleaks` |
 | `pre-commit` | activating the `guard` hook | `guard install` reports and stops before writing anything |
 
 `tree-sitter` (with the Kotlin and Swift grammars) gives nesting, import graphs and dead-code

@@ -294,6 +294,7 @@ for priority and grouping judgment, plus this mapping (DESIGN §8):
 | Sonar reliability/security issues | rule + subsystem | "3 blocker null-deref issues in the payment module" |
 | `comment_noise` | subsystem/directory | "31 files carrying commented-out code under `legacy/`" — capped at `P2` |
 | `lint_issue` | rule + module (below) | "detekt `LongMethod` in 14 files of `features/vacancy`" |
+| `security_issue`, `secret`, `secret_in_history` | **triaged first**, then rule + module (below) | "ATS off in 5 app Info.plists", "InfluxDB token in `Tools/BuildMetrics/install.sh`" |
 | `hotspot`, `edit_fanout`, `symbol_collision` | **never their own group** | they re-rank the groups above and appear as evidence inside that group's `why` |
 
 A `comment_noise` finding's `evidence.zero_coherence` lists comments that share
@@ -311,6 +312,16 @@ A `lint_issue` comes from the repository's own linter (SwiftLint, detekt) run wi
 and baseline, so the team already agreed it is a problem: it is not re-judged, only grouped. When
 the same function also carries a `function_too_long`/`function_too_complex` finding, they are one
 group, not two.
+
+A `security_issue`, `secret` or `secret_in_history` is a **lead, not a verdict**: SAST and gitleaks
+rules match shapes, so most hits are public SDK keys, storage key names or test fixtures. Before it
+enters the ledger, read the code around each one and decide: real (the value grants access or the
+pattern is reachable in a release build), public by design (analytics SDK key, OAuth client id of a
+native app), or false positive. Only real ones become groups; say how many were dropped and why in
+**Worth noting**. A secret is always reported as file:line, rule and the `masked` value from the
+finding — never open the file to quote the value, in the report, the ledger or a commit message. A
+`secret_in_history` whose file is gone still works until the key is rotated: the group's remediation
+is rotation, not a commit.
 
 **Subsystem** in a multi-module repository is the build module, not the top directory: the
 nearest directory with `build.gradle(.kts)` on Android, with `Package.swift` or `Project.swift`
@@ -396,7 +407,7 @@ back to the old budget, that just drops one of those silently.
 2. **Repository health** — one-line verdict based on overall findings/metrics, plus quality-gate
    status, analyzed revision/time, and whether Sonar was reused or freshly scanned.
 3. **Scorecard** — Reliability, Security, Maintainability, Complexity, Duplication, Coverage, plus
-   **Size**, **Token cost**, **Churn**, **Comment noise** and, when `layers.lint` is not
+   **Size**, **Token cost**, **Churn**, **Comment noise**, **Security (local)** and, when `layers.lint` is not
    `not_measured` for lack of a config, **Platform linters**. Every row carries a plain-language
    status. Sonar rows are always measured (the audit stops otherwise); Coverage without a runnable
    coverage command says so in words. Cognitive complexity comes from Sonar, CCN from `lizard`,
@@ -421,6 +432,14 @@ back to the old budget, that just drops one of those silently.
    - `not_measured` — say so with the reason. A repository written entirely in a language with no
      reader here produces this, and the honest row is "not measured", never "no comment noise
      found".
+
+   **The Security (local) row** reads `layers.security`: `sast` (semgrep version, `packs`,
+   `findings`, `parse_errors` — Swift files semgrep only partly parsed are not covered there),
+   `secrets` (gitleaks version, working-tree `findings`, `untracked` hits skipped in build output and
+   checked-out dependencies, `history.hits` and `history.by_rule`) and the count of real findings
+   after triage. A tool that did not run is the layer's `reason` verbatim, with its install command —
+   never "no vulnerabilities". This row is the only security signal for Swift: Sonar Community does
+   not analyze it.
 
    **The Platform linters row** reads `layers.lint`: per linter in `linters` — version, `ran`,
    `violations` and the top rules of `by_rule`, or its `reason` when it did not run; `not_run`

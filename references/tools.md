@@ -667,3 +667,34 @@ The prototype miss is deliberate and already pinned by
 indistinguishable on that evidence from `throw makeError(x);`, so rejecting both is the accepted
 cost of rejecting the call-site false positives. The other two are unimplemented shapes; a
 comment above one of them reaches `zero_coherence` or no bucket at all, never a wrong attribution.
+
+## Security layer — semgrep and gitleaks
+
+Verified on ios-apps (develop `1e3740d12b4`, 19 415 files), semgrep 1.188.0, gitleaks 8.30.1,
+December 2026.
+
+**`p/swift` is nearly empty without login.** `semgrep --config p/swift` ran 2 rules
+(`swift-user-defaults`, `swift-webview-config-allows-js-open-windows`) and found 0; the output says
+«need more rules? `semgrep login`». Logging in sends the project to Semgrep App, so it is never
+done. `r/swift` has 4 rules, `p/mobsfscan` 185 (24 apply to Swift). Together: 211 hits, of which 192
+are `insecure-random` (UI and analytics randomness, not crypto), 14 `ios_hardcoded_secret` (storage
+key names), 3 `ios_log`, 2 `ios_load_html_string`. 335 files were only partly parsed (`PartialParsing`):
+semgrep's Swift parser does not cover the whole language, so the layer says so in its reason.
+
+**`mobsfscan` CLI** 1.2.0 installs into its own venv in minutes (it pins its own semgrep); its iOS
+rules are the `p/mobsfscan` pack, so the layer runs that pack through the semgrep already installed.
+
+**`gitleaks dir` reads ignored directories.** On ios-apps 45 of 72 hits were in `Tuist/.build`
+(checked-out SDKs, KSCrash sample reports, sqlite sources); the run took 108 s, mostly there. The
+layer keeps tracked files only and counts the rest as `untracked`.
+
+**`--redact` blanks `Secret` and the value inside `Match`** (`KEY="REDACTED"`). The mask is cut from
+the file: the text of `Match` before and after `REDACTED` locates the value in the line.
+
+**Default rules miss nested keys.** `appmetrica_api_key: { AdHoc: '…', Release: '…' }` in a Ruby hash
+(ios-apps `fastlane/Helpers/project.rb`) is not matched: the generic rule needs the key name and the
+value on one assignment. Such keys stay a manual check.
+
+**History** (`gitleaks git`, 58 s on ios-apps): 644 hits, 566 of them `generic-api-key`
+(`Podfile.lock` checksums and similar). The strong rules are what matters there: 38 Slack webhooks,
+23 GCP API keys, 6 private keys, 3 `curl -u` credentials.

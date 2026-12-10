@@ -9,7 +9,7 @@
       "name": "code-health",
       "source": "./",
       "description": "Audit, fix, and ratchet repository code health: local metrics, required SonarQube with explained ratings, a debt ledger, and a pre-commit guard",
-      "version": "0.10.0"
+      "version": "0.11.0"
     }
   ]
 }

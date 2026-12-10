@@ -53,6 +53,7 @@ Four things Sonar cannot do at any setting, and which this plugin therefore owns
 | **L2 local** | `lizard`, `jscpd`, `madge`, `vulture`, `tree-sitter` (Kotlin and Swift, 0.9.0), plain `git`, own Python `ast` pass, own near-duplicate pass, own comment reader (`tokenize`, `ast`, a brace-comment scanner; no external tool), direct file reads | size, token cost, CCN, parameters, nesting, exact clones, near-duplicates, import cycles, dead code, comment noise, churn | all three; **the only layer in `guard`** — a pre-commit hook must be fast |
 | **L2 platform linters** (0.8.0) | SwiftLint, detekt-cli — the versions and configs the repository pins | the repository's own linter issues after its baseline, inline suppressions, baseline sizes | `audit` only — they take minutes, not a pre-commit budget |
 | **L2 build linters** (0.9.0, `--build`) | Android Lint (Gradle), Periphery (Xcode, via `mint`) — run in a temporary clone of `HEAD`, never in the user's checkout | the repository's own Android Lint issues after its baseline, Periphery's unused declarations | `audit` with `--build` only — minutes to an hour; without the flag they are named in `not_run` |
+| **L2 security** (0.11.0) | semgrep with the registry packs `p/mobsfscan` and `r/swift`, gitleaks, an own Info.plist check | SAST issues, secrets (masked), ATS turned off | `audit` only — about three minutes on ios-apps |
 | **L3 derived** | own code over L2 | churn × complexity hotspots, symbol-name collisions, edit fan-out | `audit` |
 
 Every layer is always present in the output with an explicit
@@ -519,6 +520,32 @@ output the build regenerates (`build/`, `.gradle/`, generated Xcode projects; `b
   SwiftLint's analyzer rules need a full `xcodebuild` log and are not run.
 
 Verified runs and the traps behind each choice: `references/tools.md`, "Build layer".
+
+### L2 — security (0.11.0)
+
+Sonar Community does not analyze Swift, and its secret rules know only well-known key formats: on
+ios-apps it reported nothing where a manual pass found a VK ID client secret and an InfluxDB token.
+The `security` layer runs what works locally on such a repository:
+
+- **SAST** — semgrep over the repository when it has Swift, Objective-C, Kotlin or Java: the
+  registry pack `p/mobsfscan` (MobSF's own rules, the same ones the `mobsfscan` CLI runs) and, for
+  Swift, `r/swift`. `--metrics=off`, `SEMGREP_APP*` removed from the environment, never `semgrep
+  login`: only the rule packs come from the network. `p/swift` is not used: without login it holds 2
+  rules. The `mobsfscan` CLI is not used either: same rules, an extra install.
+- **ATS** — every tracked `Info.plist` (outside test targets) with `NSAllowsArbitraryLoads`
+  (also `…InWebContent`, `…ForMedia`) is a `security_issue` of rule `ios.ats-disabled`.
+- **Secrets** — `gitleaks dir` over the working tree (hits outside tracked files are only counted
+  as `untracked`) and `gitleaks git` over the history, both `--redact`. History hits of the
+  catch-all `generic-api-key` rule are counted, not findings.
+
+Findings: `security_issue` per (tool, rule, file) in source, `secret` per (rule, file),
+`secret_in_history` per (rule, file) with the first commit and whether the file still exists. A
+secret's value never reaches the document: gitleaks redacts it, its report lives in a removed temp
+directory, and the layer cuts the mask (first 4 characters and `***`, only `***` under 12) from the
+file itself. SAST code lines (`extra.lines`) are not kept. semgrep and gitleaks are never installed
+by the plugin (Homebrew is a system change): a missing tool is a reason with the install command.
+The `audit` skill triages every hit before it becomes a group. Verified runs:
+`references/tools.md`, "Security layer".
 
 ### L2 — comments
 
